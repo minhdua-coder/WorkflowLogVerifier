@@ -27,6 +27,36 @@ Check(load.Events.Count == 42, $"CSV mẫu có 42 dòng (thực tế {load.Event
 Check(load.Events.All(e => e.CreatedAt.HasValue), "Mọi create_at đều parse được");
 Check(load.Events[1].PayloadJson.StartsWith("{\"raw\""), "Payload JSON giải mã đúng dấu nháy kép");
 
+// ---------- 1b. Giải mã payload bị escape nhiều lần (JSON lồng JSON, \u0022, \u1ec5) ----------
+{
+    // "result" là chuỗi JSON; bên trong có "text" cũng là chuỗi JSON dùng \u0022 thay cho dấu nháy
+    var nested = """{"callId":"c1","kind":"tool","result":"{\"$type\":\"text\",\"text\":\"{\\u0022success\\u0022:false,\\u0022message\\u0022:\\u0022Case with ID 42 not found.\\u0022,\\u0022data\\u0022:false}\",\"annotations\":null}","error":null}""";
+    // "output" là chuỗi có \u0022 nằm NGOÀI chuỗi con (JSON không hợp lệ nếu chưa giải mã) + tiếng Việt
+    var doubled = """{"output":"{\\u0022ok\\u0022:true,\\u0022name\\u0022:\\u0022Nguy\\u1ec5n V\\u0103n A\\u0022}"}""";
+
+    var cn = JsonUtil.CompactJson(nested);
+    Check(!cn.Contains("u0022") && !cn.Contains("\\u"), "JSON lồng nhau: không còn \\u0022 trong bản giải mã");
+    Check(cn.Contains("\"success\":false") && cn.Contains("Case with ID 42 not found."), "JSON lồng nhau được mở thành đối tượng đọc được");
+    Check(JsonUtil.PrettyJson(nested).Contains("\"success\": false"), "PrettyJson cũng giải mã sâu");
+
+    var cd = JsonUtil.CompactJson(doubled);
+    Check(cd.Contains("\"ok\":true") && cd.Contains("Nguyễn Văn A"), "\\u0022 nằm ngoài chuỗi + \\u1ec5 được giải mã đúng (tiếng Việt)");
+    Check(JsonUtil.CompactJson("not json \\u00e1 \\u0022x\\u0022") == "not json á \"x\"", "Văn bản không phải JSON vẫn được giải \\uXXXX");
+    Check(JsonUtil.CompactJson("{\"a\":\"[1] không phải json\"}").Contains("[1] không phải json"), "Chuỗi giống JSON nhưng không parse được thì giữ nguyên");
+    Check(JsonUtil.CompactJson("{\"n\":12345678901234567890,\"s\":\"C:\\\\new\\\\dir\"}").Contains("12345678901234567890"), "Số lớn không bị đổi dạng");
+
+    var ev = new LogEvent { Id = "e1", WorkflowRunId = "r", NodeKey = "n", EventType = "agent.tool.result", PayloadJson = nested + "", RowNumber = 1, CreatedAt = DateTime.UtcNow };
+    var ev2 = new LogEvent { Id = "e2", WorkflowRunId = "r", NodeKey = "n", EventType = "x", PayloadJson = doubled, RowNumber = 2, CreatedAt = DateTime.UtcNow.AddSeconds(1) };
+    Check(!ev.PayloadPreview.Contains("u0022"), "Cột payload trong lưới không còn \\u0022");
+    Check(EvidenceVerifier.QuoteMatches(ev, "\"success\":false,\"message\":\"Case with ID 42 not found.\""), "Quote theo dạng đã giải mã → khớp log");
+    Check(EvidenceVerifier.QuoteMatches(ev, "\"callId\":\"c1\",\"kind\":\"tool\"") && EvidenceVerifier.QuoteMatches(ev, "{\\\"$type\\\":\\\"text\\\""), "Quote theo nguyên văn CSV (còn dấu \\\") vẫn khớp");
+    Check(EvidenceVerifier.QuoteMatches(ev2, "Nguyễn Văn A"), "Quote tiếng Việt (nguyên văn là \\u1ec5) → khớp log");
+    Check(!EvidenceVerifier.QuoteMatches(ev, "\"success\":true"), "Quote sai vẫn bị từ chối");
+    var ls = new LogStore(new[] { ev, ev2 });
+    Check(ls.Search("r", null, null, "Nguyễn").Count() == 1 && ls.Search("r", null, null, "\"success\":false").Count() == 1, "Tìm kiếm trên nội dung đã giải mã");
+    Check(LogStore.FormatEvent(ev, 5000).Contains("Case with ID 42"), "Agent nhận payload đã giải mã");
+}
+
 var tmp = Path.Combine(Path.GetTempPath(), "wfv_selftest.csv");
 File.WriteAllText(tmp, "﻿Id;Workflow Run Id;Node Key;Event Type;Event Payload Json;Created At\n" +
     "1;r1;n1;t;\"{\"\"a\"\":\"\"line1\nline2; x\"\"}\";2026-01-01T10:00:00Z\n" +

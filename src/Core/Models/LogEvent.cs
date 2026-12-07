@@ -15,11 +15,15 @@ public sealed class LogEvent
     /// <summary>Số thứ tự dòng dữ liệu trong CSV (bắt đầu từ 1, không tính header).</summary>
     public int RowNumber { get; init; }
 
+    string? _payloadText;
+    /// <summary>Payload đã giải mã sâu (JSON lồng nhau được mở ra, \uXXXX thành ký tự thật), dạng 1 dòng. Dùng cho hiển thị, tìm kiếm, gửi cho agent.</summary>
+    public string PayloadText => _payloadText ??= JsonUtil.CompactJson(PayloadJson);
+
     public string PayloadPreview
     {
         get
         {
-            var s = PayloadJson.Replace("\r", " ").Replace("\n", " ");
+            var s = PayloadText.Replace("\r", " ").Replace("\n", " ");
             return s.Length <= 160 ? s : s.Substring(0, 160) + "…";
         }
     }

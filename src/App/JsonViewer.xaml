@@ -1,0 +1,18 @@
+<UserControl x:Class="WorkflowLogVerifier.App.JsonViewer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <DockPanel>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4" LastChildFill="False">
+            <Button x:Name="CopyPayloadBtn" Content="Sao chép payload" Padding="10,3" Margin="0,0,6,0" Click="CopyPayload_Click"
+                    ToolTip="Sao chép payload JSON đã format (đã giải mã \uXXXX và JSON lồng nhau)"/>
+            <Button x:Name="CopyAllBtn" Content="Sao chép cả event" Padding="10,3" Margin="0,0,6,0" Click="CopyAll_Click"
+                    ToolTip="Sao chép id, run, node_key, event_type, create_at kèm payload"/>
+            <Button x:Name="CopyRawBtn" Content="Sao chép nguyên văn CSV" Padding="10,3" Margin="0,0,6,0" Click="CopyRaw_Click"
+                    ToolTip="Sao chép payload đúng như trong file CSV (chưa giải mã)"/>
+            <TextBlock x:Name="Status" VerticalAlignment="Center" Foreground="#FF0B7A4B" FontWeight="SemiBold"/>
+        </DockPanel>
+        <RichTextBox x:Name="Rtb" IsReadOnly="True" BorderBrush="#FFD8DCE3" Background="#FFFCFCFD"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                     FontFamily="{StaticResource MonoFont}" FontSize="12" Padding="2"/>
+    </DockPanel>
+</UserControl>

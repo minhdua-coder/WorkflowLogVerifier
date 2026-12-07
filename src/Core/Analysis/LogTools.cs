@@ -165,7 +165,7 @@ public static class LogTools
         var e = env.Logs.FindById(id, pref) ?? throw new ToolException($"Không có event id='{id}'.");
         var offset = Math.Max(0, a.Int("offset", 0));
         var max = Math.Clamp(a.Int("max_chars", 12000), 500, 30000);
-        var payload = JsonUtil.CompactJson(e.PayloadJson);
+        var payload = e.PayloadText;
         var sb = new StringBuilder();
         sb.AppendLine($"[id={e.Id}] run={e.WorkflowRunId} time={e.CreatedAtRaw} node={e.NodeKey} type={e.EventType} (payload dài {payload.Length:N0} ký tự)");
         if (offset >= payload.Length && payload.Length > 0) return sb + "offset vượt quá độ dài payload.";
@@ -186,7 +186,7 @@ public static class LogTools
         sb.AppendLine($"Tìm '{text}' trong run {run}: {hits.Count} event khớp (hiện {Math.Min(limit, hits.Count)}, thời gian tăng dần)");
         foreach (var e in hits.Take(limit))
         {
-            var p = JsonUtil.CompactJson(e.PayloadJson);
+            var p = e.PayloadText;
             var idx = p.IndexOf(text, StringComparison.OrdinalIgnoreCase);
             string snip;
             if (idx < 0) snip = JsonUtil.Truncate(p, 200);

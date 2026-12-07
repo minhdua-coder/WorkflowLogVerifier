@@ -58,10 +58,11 @@ public sealed class MainViewModel : ObservableObject
     string _projectPath = Storage.DefaultProjectPath;
     LogStore _logs = LogStore.Empty;
     CancellationTokenSource? _cts;
-    bool _suppress;
 
     public MainViewModel()
     {
+        NodeFilter.Changed += ApplyEventFilter;
+        TypeFilter.Changed += ApplyEventFilter;
         var (settings, last) = Storage.LoadSettings();
         Settings = settings;
         Results = new ResultRepository(_project.Results);
@@ -294,8 +295,9 @@ public sealed class MainViewModel : ObservableObject
 
     public ObservableCollection<RunInfo> Runs { get; } = new();
     public ObservableCollection<string> CsvNodeKeys { get; } = new();
-    public ObservableCollection<string> NodeFilterOptions { get; } = new() { AllLabel };
-    public ObservableCollection<string> TypeFilterOptions { get; } = new() { AllLabel };
+    /// <summary>Bộ lọc chọn nhiều theo node_key / event_type (tab ① Log CSV).</summary>
+    public MultiFilter NodeFilter { get; } = new(LogStore.KeyEquals!);
+    public MultiFilter TypeFilter { get; } = new((a, b) => string.Equals(a, b, StringComparison.Ordinal));
 
     RunInfo? _selectedRun;
     public RunInfo? SelectedRun
@@ -314,9 +316,7 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    string _nodeFilter = AllLabel, _typeFilter = AllLabel, _textFilter = "";
-    public string NodeFilter { get => _nodeFilter; set { if (Set(ref _nodeFilter, value ?? AllLabel) && !_suppress) ApplyEventFilter(); } }
-    public string TypeFilter { get => _typeFilter; set { if (Set(ref _typeFilter, value ?? AllLabel) && !_suppress) ApplyEventFilter(); } }
+    string _textFilter = "";
     public string TextFilter { get => _textFilter; set { if (Set(ref _textFilter, value ?? "")) ApplyEventFilter(); } }
 
     ObservableCollection<LogEvent> _filtered = new();
@@ -329,12 +329,8 @@ public sealed class MainViewModel : ObservableObject
     public LogEvent? SelectedEvent
     {
         get => _selectedEvent;
-        set { if (Set(ref _selectedEvent, value)) Raise(nameof(SelectedEventText)); }
+        set => Set(ref _selectedEvent, value);
     }
-
-    public string SelectedEventText => SelectedEvent == null
-        ? "Chọn một dòng log để xem payload đầy đủ."
-        : $"id: {SelectedEvent.Id}\nworkflow_run_id: {SelectedEvent.WorkflowRunId}\nnode_key: {SelectedEvent.NodeKey}\nevent_type: {SelectedEvent.EventType}\ncreate_at: {SelectedEvent.CreatedAtRaw}\n(dòng CSV số {SelectedEvent.RowNumber})\n\n{JsonUtil.PrettyJson(SelectedEvent.PayloadJson)}";
 
     async Task PickCsvAsync()
     {
@@ -391,34 +387,28 @@ public sealed class MainViewModel : ObservableObject
 
     void RefreshFilterOptions()
     {
-        _suppress = true;
-        try
+        if (SelectedRun == null)
         {
-            NodeFilterOptions.Clear();
-            TypeFilterOptions.Clear();
-            NodeFilterOptions.Add(AllLabel);
-            TypeFilterOptions.Add(AllLabel);
-            if (SelectedRun != null)
-            {
-                foreach (var k in SelectedRun.NodeKeys) NodeFilterOptions.Add(k);
-                foreach (var t in _logs.GetRunEvents(SelectedRun.RunId).Select(e => e.EventType).Distinct().OrderBy(x => x))
-                    TypeFilterOptions.Add(t);
-            }
-            NodeFilter = AllLabel;
-            TypeFilter = AllLabel;
+            NodeFilter.Reset(Array.Empty<(string, int)>());
+            TypeFilter.Reset(Array.Empty<(string, int)>());
+            return;
         }
-        finally { _suppress = false; }
+        var events = _logs.GetRunEvents(SelectedRun.RunId);
+        // node_key theo thứ tự xuất hiện trong log, kèm số event
+        NodeFilter.Reset(SelectedRun.NodeKeys.Select(k => (k, events.Count(e => LogStore.KeyEquals(e.NodeKey, k)))));
+        TypeFilter.Reset(events.GroupBy(e => e.EventType).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => (g.Key, g.Count())));
     }
 
     void ApplyEventFilter()
     {
         IEnumerable<LogEvent> src = SelectedRun != null ? _logs.GetRunEvents(SelectedRun.RunId) : _logs.AllEvents;
-        if (NodeFilter != AllLabel) src = src.Where(e => LogStore.KeyEquals(e.NodeKey, NodeFilter));
-        if (TypeFilter != AllLabel) src = src.Where(e => e.EventType == TypeFilter);
+        if (NodeFilter.IsActive) src = src.Where(e => NodeFilter.Matches(e.NodeKey));
+        if (TypeFilter.IsActive) src = src.Where(e => TypeFilter.Matches(e.EventType));
         if (!string.IsNullOrWhiteSpace(TextFilter))
         {
             var t = TextFilter.Trim();
-            src = src.Where(e => e.PayloadJson.Contains(t, StringComparison.OrdinalIgnoreCase)
+            src = src.Where(e => e.PayloadText.Contains(t, StringComparison.OrdinalIgnoreCase)
+                              || e.PayloadJson.Contains(t, StringComparison.OrdinalIgnoreCase)
                               || e.EventType.Contains(t, StringComparison.OrdinalIgnoreCase)
                               || e.Id == t);
         }

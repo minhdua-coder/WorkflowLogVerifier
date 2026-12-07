@@ -1,0 +1,53 @@
+<UserControl x:Class="WorkflowLogVerifier.App.MultiSelectBox"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- DataContext = MultiFilter -->
+    <Grid>
+        <Button x:Name="Toggle" Click="Toggle_Click" HorizontalContentAlignment="Stretch" Padding="8,3"
+                ToolTip="{Binding ToolTip}" Background="White" BorderBrush="#FF9AA3AF">
+            <DockPanel LastChildFill="True">
+                <TextBlock DockPanel.Dock="Right" Text="&#x25BE;" Margin="8,0,0,0" VerticalAlignment="Center" Foreground="#FF6B7280"/>
+                <TextBlock Text="{Binding Summary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+            </DockPanel>
+        </Button>
+        <Popup x:Name="Pop" PlacementTarget="{Binding ElementName=Toggle}" Placement="Bottom" StaysOpen="False"
+               AllowsTransparency="True" Closed="Pop_Closed" PopupAnimation="Fade">
+            <Border Background="White" BorderBrush="#FF9AA3AF" BorderThickness="1" Padding="6" CornerRadius="4" Margin="0,2,6,6"
+                    MinWidth="{Binding ActualWidth, ElementName=Toggle}" MaxWidth="460">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="8" ShadowDepth="2" Opacity="0.25"/>
+                </Border.Effect>
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,4">
+                        <Button Content="Chọn tất cả" Command="{Binding SelectAllCommand}" Padding="8,2" Margin="0,0,6,0"/>
+                        <Button Content="Bỏ chọn" Command="{Binding ClearCommand}" Padding="8,2"/>
+                    </StackPanel>
+                    <ListBox ItemsSource="{Binding Options}" MaxHeight="320" BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="Padding" Value="2"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <ContentPresenter/>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <!-- dùng TextBlock để dấu _ trong tên không bị coi là phím tắt (access key) -->
+                                <CheckBox IsChecked="{Binding IsChecked}" Margin="2,2" ToolTip="{Binding Name}">
+                                    <TextBlock Text="{Binding Display}"/>
+                                </CheckBox>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </DockPanel>
+            </Border>
+        </Popup>
+    </Grid>
+</UserControl>

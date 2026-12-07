@@ -106,7 +106,7 @@ public sealed class LogStore
         if (!string.IsNullOrWhiteSpace(eventType))
             src = src.Where(e => string.Equals(e.EventType, eventType, StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(text))
-            src = src.Where(e => Contains(e.PayloadJson, text) || Contains(e.EventType, text) || Contains(e.Id, text));
+            src = src.Where(e => Contains(e.PayloadText, text) || Contains(e.PayloadJson, text) || Contains(e.EventType, text) || Contains(e.Id, text));
         return src;
     }
 
@@ -119,7 +119,7 @@ public sealed class LogStore
         var types = list.GroupBy(e => e.EventType, StringComparer.OrdinalIgnoreCase)
                         .Select(g => new KeyValuePair<string, int>(g.Key, g.Count()))
                         .OrderByDescending(k => k.Value).ToList();
-        var sus = list.Where(e => Suspicious.IsMatch(e.EventType) || Suspicious.IsMatch(e.PayloadJson)).ToList();
+        var sus = list.Where(e => Suspicious.IsMatch(e.EventType) || Suspicious.IsMatch(e.PayloadText)).ToList();
         return new NodeStats
         {
             Count = list.Count,
@@ -132,13 +132,13 @@ public sealed class LogStore
             EventTypeCounts = types,
             SuspiciousCount = sus.Count,
             SuspiciousIds = sus.Take(8).Select(e => e.Id).ToList(),
-            TotalPayloadChars = list.Sum(e => e.PayloadJson.Length)
+            TotalPayloadChars = list.Sum(e => e.PayloadText.Length)
         };
     }
 
     public static string FormatEvent(LogEvent e, int maxPayloadChars)
     {
-        var p = JsonUtil.CompactJson(e.PayloadJson);
+        var p = e.PayloadText;
         var body = JsonUtil.Truncate(p, maxPayloadChars, $"dùng get_event id=\"{e.Id}\" để đọc đầy đủ");
         return $"[id={e.Id}] time={e.CreatedAtRaw} node={e.NodeKey} type={e.EventType}\n  payload: {body}";
     }

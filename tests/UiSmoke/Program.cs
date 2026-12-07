@@ -26,7 +26,11 @@ static class Program
         Environment.SetEnvironmentVariable("WFV_DATA_DIR", dataDir);
 
         // ---- dựng project mẫu có sẵn kết quả ----
-        var csv = Path.Combine(samples, "sample_log.csv");
+        // bản sao CSV mẫu + 1 event có JSON lồng nhau (", tiếng Việt ễ) để thử hiển thị/giải mã
+        var csv = Path.Combine(outDir, "log_nested.csv");
+        var nestedPayload = """{"callId":"call_ZYrW6dW","tool":"update_document_extraction_result","kind":"tool","succeeded":true,"result":"{\"$type\":\"text\",\"text\":\"{\\u0022success\\u0022:false,\\u0022message\\u0022:\\u0022Không tìm thấy hồ sơ Nguy\\u1ec5n V\\u0103n A\\u0022,\\u0022data\\u0022:false,\\u0022count\\u0022:3}\",\"annotations\":null}","truncated":false,"error":null}""";
+        File.Copy(Path.Combine(samples, "sample_log.csv"), csv, true);
+        File.AppendAllText(csv, "\r\n9001,run-002,calculate_price,agent.tool.result,\"" + nestedPayload.Replace("\"", "\"\"") + "\",2026-12-01 11:00:04.900\r\n");
         var logs = new LogStore(CsvLogReader.Load(csv).Events);
         var wf = Storage.LoadWorkflow(Path.Combine(samples, "sample_workflow.json"));
         var project = new ProjectData { CsvPath = csv, SelectedRunId = "run-002", Workflow = wf };
@@ -78,6 +82,35 @@ static class Program
                 vm.SelectedEvent = vm.FilteredEvents.FirstOrDefault(e => e.Id == "37");
                 Snap(win, Path.Combine(outDir, "1-log.png"));
 
+                // --- bộ lọc chọn nhiều ---
+                var total = vm.FilteredEvents.Count;
+                Console.WriteLine($"Node options={vm.NodeFilter.Options.Count} Type options={vm.TypeFilter.Options.Count} (tổng {total} event)");
+                vm.NodeFilter.Options.First(o => o.Name == "calculate_price").IsChecked = true;
+                vm.NodeFilter.Options.First(o => o.Name == "receive_order").IsChecked = true;
+                var two = vm.FilteredEvents.Count;
+                var expect = vm.FilteredEvents.Count(e => e.NodeKey is "calculate_price" or "receive_order");
+                Console.WriteLine($"Chọn 2 node → {two} event (đếm lại {expect}); Summary='{vm.NodeFilter.Summary}'");
+                if (two != expect || two >= total || two == 0) throw new Exception("Lọc nhiều node sai");
+                vm.TypeFilter.Options.First(o => o.Name == "node_output").IsChecked = true;
+                vm.TypeFilter.Options.First(o => o.Name == "agent.tool.result").IsChecked = true;
+                Console.WriteLine($"+ 2 event_type → {vm.FilteredEvents.Count} event; Summary='{vm.TypeFilter.Summary}'");
+                if (vm.FilteredEvents.Any(e => e.EventType is not ("node_output" or "agent.tool.result"))) throw new Exception("Lọc nhiều event_type sai");
+                vm.SelectedEvent = vm.FilteredEvents.FirstOrDefault(e => e.Id == "9001");
+                await Task.Delay(400);
+                Snap(win, Path.Combine(outDir, "1b-log-multifilter.png"));
+                var boxes = FindAll<MultiSelectBox>(win).ToList();
+                var pop = (System.Windows.Controls.Primitives.Popup)boxes[0].FindName("Pop");
+                pop.IsOpen = true;
+                await Task.Delay(500);
+                SnapElement((FrameworkElement)pop.Child, Path.Combine(outDir, "1c-multiselect-popup.png"));
+                pop.IsOpen = false;
+                vm.NodeFilter.ClearCommand.Execute(null);
+                vm.TypeFilter.ClearCommand.Execute(null);
+                if (vm.FilteredEvents.Count != total) throw new Exception("Bỏ chọn phải trả về toàn bộ event");
+                vm.SelectedEvent = vm.FilteredEvents.FirstOrDefault(e => e.Id == "9001");
+                await Task.Delay(300);
+                Snap(win, Path.Combine(outDir, "1d-json-colored.png"));
+
                 vm.SelectedTabIndex = 1;
                 await Task.Delay(300);
                 vm.SelectedNode = vm.Workflow.Nodes[3];
@@ -117,6 +150,29 @@ static class Program
         using (var sr = new StreamReader(fs)) errs = sr.ReadToEnd();
         Console.WriteLine(string.IsNullOrWhiteSpace(errs) ? "Không có lỗi binding." : "LỖI BINDING:\n" + errs);
         return failed ? 1 : 0;
+    }
+
+    static IEnumerable<T> FindAll<T>(DependencyObject root) where T : DependencyObject
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var c = VisualTreeHelper.GetChild(root, i);
+            if (c is T t) yield return t;
+            foreach (var x in FindAll<T>(c)) yield return x;
+        }
+    }
+
+    static void SnapElement(FrameworkElement el, string path)
+    {
+        el.UpdateLayout();
+        var w = Math.Max(1, (int)Math.Ceiling(el.ActualWidth));
+        var h = Math.Max(1, (int)Math.Ceiling(el.ActualHeight));
+        var bmp = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        bmp.Render(el);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(bmp));
+        using var fs = File.Create(path);
+        enc.Save(fs);
     }
 
     static void Snap(Window w, string path)

@@ -116,9 +116,9 @@
                         <TextBlock DockPanel.Dock="Right" Text="{Binding FilterInfo}" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="node_key" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{StaticResource Muted}"/>
-                            <ComboBox Width="180" ItemsSource="{Binding NodeFilterOptions}" SelectedItem="{Binding NodeFilter}" Margin="0,0,12,0"/>
+                            <local:MultiSelectBox Width="200" DataContext="{Binding NodeFilter}" Margin="0,0,12,0"/>
                             <TextBlock Text="event_type" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{StaticResource Muted}"/>
-                            <ComboBox Width="180" ItemsSource="{Binding TypeFilterOptions}" SelectedItem="{Binding TypeFilter}" Margin="0,0,12,0"/>
+                            <local:MultiSelectBox Width="200" DataContext="{Binding TypeFilter}" Margin="0,0,12,0"/>
                             <TextBlock Text="chứa chữ" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{StaticResource Muted}"/>
                             <TextBox Width="260" Text="{Binding TextFilter, UpdateSourceTrigger=PropertyChanged}"/>
                         </StackPanel>
@@ -158,10 +158,7 @@
                             </DataGrid.Columns>
                         </DataGrid>
                         <GridSplitter Grid.Row="2" Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"/>
-                        <TextBox Grid.Row="2" Grid.Column="2" Text="{Binding SelectedEventText, Mode=OneWay}" IsReadOnly="True"
-                                 AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
-                                 HorizontalScrollBarVisibility="Auto" FontFamily="{StaticResource MonoFont}" FontSize="12"
-                                 VerticalContentAlignment="Top"/>
+                        <local:JsonViewer Grid.Row="2" Grid.Column="2" Event="{Binding SelectedEvent}"/>
                     </Grid>
                 </Grid>
             </TabItem>

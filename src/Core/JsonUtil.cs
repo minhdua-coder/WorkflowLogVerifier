@@ -27,27 +27,92 @@ public static class JsonUtil
         Converters = { new JsonStringEnumConverter() }
     };
 
-    /// <summary>Rút gọn JSON (bỏ khoảng trắng). Không phải JSON hợp lệ thì trả về nguyên văn (đã trim).</summary>
-    public static string CompactJson(string raw)
+    /// <summary>
+    /// Rút gọn JSON (bỏ khoảng trắng) và "giải mã sâu": chuỗi chứa JSON lồng nhau được mở ra thành đối tượng,
+    /// chuỗi chứa \uXXXX (vd " = ") được đổi thành ký tự thật. Không phải JSON hợp lệ thì giải \uXXXX rồi trả về (đã trim).
+    /// </summary>
+    public static string CompactJson(string raw) => Render(raw, CompactOptions, pretty: false, deep: true);
+
+    /// <summary>Như <see cref="CompactJson"/> nhưng có thụt lề, dùng để hiển thị cho người đọc.</summary>
+    public static string PrettyJson(string raw) => Render(raw, PrettyOptions, pretty: true, deep: true);
+
+    /// <summary>Rút gọn JSON nhưng KHÔNG giải mã sâu (giữ đúng cấu trúc chuỗi lồng nhau như trong CSV).</summary>
+    public static string CompactJsonRaw(string raw) => Render(raw, CompactOptions, pretty: false, deep: false);
+
+    static string Render(string raw, JsonSerializerOptions opt, bool pretty, bool deep)
     {
         if (string.IsNullOrWhiteSpace(raw)) return "";
         try
         {
-            using var doc = JsonDocument.Parse(raw);
-            return JsonSerializer.Serialize(doc.RootElement, CompactOptions);
+            if (!deep)
+            {
+                using var doc = JsonDocument.Parse(raw);
+                return JsonSerializer.Serialize(doc.RootElement, opt);
+            }
+            var node = Unwrap(JsonNode.Parse(raw), 0);
+            return node is null ? "null" : node.ToJsonString(opt);
         }
-        catch { return raw.Trim(); }
+        catch
+        {
+            var s = deep ? DecodeEscapes(raw) : raw;
+            return pretty ? s : s.Trim();
+        }
     }
 
-    public static string PrettyJson(string raw)
+    const int MaxNestDepth = 8;
+    static readonly System.Text.RegularExpressions.Regex UEsc =
+        new(@"\\u([0-9a-fA-F]{4})", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>Đổi các chuỗi \uXXXX còn nguyên dạng chữ (do log bị escape 2 lần) thành ký tự thật.</summary>
+    public static string DecodeEscapes(string s)
+        => s.Contains("\\u", StringComparison.Ordinal)
+            ? UEsc.Replace(s, m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString())
+            : s;
+
+    static JsonNode? Unwrap(JsonNode? n, int depth)
     {
-        if (string.IsNullOrWhiteSpace(raw)) return "";
-        try
+        switch (n)
         {
-            using var doc = JsonDocument.Parse(raw);
-            return JsonSerializer.Serialize(doc.RootElement, PrettyOptions);
+            case null: return null;
+            case JsonObject o:
+                var no = new JsonObject();
+                foreach (var kv in o) no[kv.Key] = Unwrap(kv.Value, depth);
+                return no;
+            case JsonArray a:
+                var na = new JsonArray();
+                foreach (var x in a) na.Add(Unwrap(x, depth));
+                return na;
+            case JsonValue v when v.TryGetValue<string>(out var s):
+                return UnwrapString(s, depth);
+            default:
+                return n.DeepClone();
         }
-        catch { return raw; }
+    }
+
+    static JsonNode? UnwrapString(string s, int depth)
+    {
+        var t = s.Trim();
+        if (depth < MaxNestDepth && LooksLikeJson(t))
+        {
+            // 1) thử nguyên dạng (trường hợp JSON lồng hợp lệ: " nằm trong chuỗi con)
+            var parsed = TryParse(t);
+            // 2) " nằm ngoài chuỗi (log bị escape 2 lần) → giải mã rồi parse lại
+            if (parsed is null && t.Contains("\\u", StringComparison.Ordinal))
+            {
+                var dec = DecodeEscapes(t);
+                if (LooksLikeJson(dec.Trim())) parsed = TryParse(dec.Trim());
+            }
+            if (parsed is not null) return Unwrap(parsed, depth + 1);
+        }
+        return JsonValue.Create(DecodeEscapes(s));
+    }
+
+    static bool LooksLikeJson(string t)
+        => t.Length >= 2 && ((t[0] == '{' && t[^1] == '}') || (t[0] == '[' && t[^1] == ']'));
+
+    static JsonNode? TryParse(string t)
+    {
+        try { return JsonNode.Parse(t); } catch { return null; }
     }
 
     public static string Truncate(string s, int max, string? hint = null)

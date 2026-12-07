@@ -108,11 +108,14 @@ public static class EvidenceVerifier
     {
         var hay = new[]
         {
-            Squash(e.PayloadJson),
-            Squash(JsonUtil.CompactJson(e.PayloadJson)),
+            Squash(e.PayloadText),                              // dạng agent được thấy (đã giải mã sâu)
+            Squash(JsonUtil.PrettyJson(e.PayloadJson)),         // dạng người dùng thấy trong khung chi tiết
+            Squash(e.PayloadJson),                              // nguyên văn CSV
+            Squash(JsonUtil.CompactJsonRaw(e.PayloadJson)),     // JSON rút gọn nhưng chưa giải mã
+            Squash(JsonUtil.DecodeEscapes(e.PayloadJson)),
             Squash(e.EventType),
             Squash(e.NodeKey),
-            Squash(e.EventType + " " + e.PayloadJson)
+            Squash(e.EventType + " " + e.PayloadText)
         };
         var parts = quote.Split(new[] { "...", "…" }, StringSplitOptions.RemoveEmptyEntries)
                          .Select(Squash).Where(p => p.Length >= 2).ToList();
