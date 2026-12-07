@@ -1,0 +1,641 @@
+<Window x:Class="WorkflowLogVerifier.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:WorkflowLogVerifier.App"
+        Icon="Assets/app.ico"
+        Title="{Binding WindowTitle}" Width="1360" Height="860" MinWidth="1000" MinHeight="640"
+        FontFamily="{StaticResource UiFont}" FontSize="13"
+        Closing="Window_Closing">
+    <Window.Resources>
+        <local:StatusBrushConverter x:Key="StatusBrush"/>
+        <local:VerdictLabelConverter x:Key="VerdictLabel"/>
+        <local:CheckStatusLabelConverter x:Key="CheckLabel"/>
+        <local:NullToVisibilityConverter x:Key="NullToVis"/>
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+
+        <SolidColorBrush x:Key="Muted" Color="#6B7280"/>
+        <SolidColorBrush x:Key="Line" Color="#D8DCE3"/>
+        <SolidColorBrush x:Key="PanelBg" Color="#F6F7F9"/>
+
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="12,5"/>
+            <Setter Property="Margin" Value="0,0,6,0"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Padding" Value="4,3"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Padding" Value="4,3"/>
+        </Style>
+        <Style x:Key="Heading" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,12,0,4"/>
+        </Style>
+        <Style x:Key="FieldLabel" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,10,0,3"/>
+        </Style>
+        <Style x:Key="Hint" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="FontSize" Value="12"/>
+        </Style>
+        <Style x:Key="MultiLine" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+            <Setter Property="AcceptsReturn" Value="True"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+            <Setter Property="VerticalContentAlignment" Value="Top"/>
+            <Setter Property="MinHeight" Value="58"/>
+        </Style>
+        <Style x:Key="Badge" TargetType="Border">
+            <Setter Property="CornerRadius" Value="3"/>
+            <Setter Property="Padding" Value="7,1"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="DataGrid">
+            <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="AutoGenerateColumns" Value="False"/>
+            <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+            <Setter Property="HorizontalGridLinesBrush" Value="#E6E8EC"/>
+            <Setter Property="HeadersVisibility" Value="Column"/>
+            <Setter Property="SelectionMode" Value="Single"/>
+            <Setter Property="RowHeaderWidth" Value="0"/>
+            <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="CanUserAddRows" Value="False"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Thanh công cụ -->
+        <Border Background="{StaticResource PanelBg}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="10,7">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                    <Button Content="Project mới…" Command="{Binding NewProjectCommand}"/>
+                    <Button Content="Mở project…" Command="{Binding OpenProjectCommand}"/>
+                    <Button Content="Lưu thành…" Command="{Binding SaveProjectAsCommand}"/>
+                </StackPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <TextBlock Text="Run đang xét:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                    <ComboBox Width="260" ItemsSource="{Binding Runs}" SelectedItem="{Binding SelectedRun}"
+                              IsEnabled="{Binding IsIdle}"/>
+                </StackPanel>
+                <TextBlock Text="{Binding ProjectPath}" Foreground="{StaticResource Muted}" VerticalAlignment="Center"
+                           Margin="10,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding ProjectPath}"/>
+            </DockPanel>
+        </Border>
+
+        <TabControl Grid.Row="1" SelectedIndex="{Binding SelectedTabIndex}" Margin="0" Padding="0">
+
+            <!-- ============ TAB 1: LOG CSV ============ -->
+            <TabItem Header="① Log CSV" Padding="12,6">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Orientation="Horizontal">
+                        <Button Content="Chọn file CSV…" Command="{Binding PickCsvCommand}" FontWeight="SemiBold"/>
+                        <TextBlock Text="{Binding CsvPathText}" VerticalAlignment="Center" Foreground="{StaticResource Muted}"/>
+                    </StackPanel>
+                    <TextBlock Grid.Row="1" Text="{Binding CsvStatus}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+
+                    <DockPanel Grid.Row="2" Margin="0,10,0,6">
+                        <TextBlock DockPanel.Dock="Left" Text="Lọc:" VerticalAlignment="Center" Margin="0,0,8,0" FontWeight="SemiBold"/>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding FilterInfo}" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="node_key" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{StaticResource Muted}"/>
+                            <ComboBox Width="180" ItemsSource="{Binding NodeFilterOptions}" SelectedItem="{Binding NodeFilter}" Margin="0,0,12,0"/>
+                            <TextBlock Text="event_type" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{StaticResource Muted}"/>
+                            <ComboBox Width="180" ItemsSource="{Binding TypeFilterOptions}" SelectedItem="{Binding TypeFilter}" Margin="0,0,12,0"/>
+                            <TextBlock Text="chứa chữ" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{StaticResource Muted}"/>
+                            <TextBox Width="260" Text="{Binding TextFilter, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <Grid Grid.Row="3">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="2*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="110"/>
+                            <RowDefinition Height="6"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+
+                        <DataGrid Grid.ColumnSpan="3" ItemsSource="{Binding Runs}" SelectedItem="{Binding SelectedRun}">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="workflow__run__id" Binding="{Binding RunId}" Width="200"/>
+                                <DataGridTextColumn Header="Số event" Binding="{Binding EventCount}" Width="80"/>
+                                <DataGridTextColumn Header="Bắt đầu" Binding="{Binding StartText}" Width="170"/>
+                                <DataGridTextColumn Header="Kết thúc" Binding="{Binding EndText}" Width="170"/>
+                                <DataGridTextColumn Header="Node (theo thứ tự xuất hiện trong log)" Binding="{Binding NodeKeysText}" Width="*"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <GridSplitter Grid.Row="1" Grid.ColumnSpan="3" Height="6" HorizontalAlignment="Stretch" Background="Transparent"/>
+
+                        <DataGrid Grid.Row="2" ItemsSource="{Binding FilteredEvents}" SelectedItem="{Binding SelectedEvent}"
+                                  EnableRowVirtualization="True">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="id" Binding="{Binding Id}" Width="64"/>
+                                <DataGridTextColumn Header="create__at" Binding="{Binding CreatedAtRaw}" Width="165"/>
+                                <DataGridTextColumn Header="node__key" Binding="{Binding NodeKey}" Width="140"/>
+                                <DataGridTextColumn Header="event__type" Binding="{Binding EventType}" Width="130"/>
+                                <DataGridTextColumn Header="event__payload__json" Binding="{Binding PayloadPreview}" Width="*"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <GridSplitter Grid.Row="2" Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"/>
+                        <TextBox Grid.Row="2" Grid.Column="2" Text="{Binding SelectedEventText, Mode=OneWay}" IsReadOnly="True"
+                                 AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                 HorizontalScrollBarVisibility="Auto" FontFamily="{StaticResource MonoFont}" FontSize="12"
+                                 VerticalContentAlignment="Top"/>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
+            <!-- ============ TAB 2: WORKFLOW ============ -->
+            <TabItem Header="② Mô tả workflow" Padding="12,6">
+                <Grid Margin="12" IsEnabled="{Binding IsIdle}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="320"/>
+                        <ColumnDefinition Width="14"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="Các node theo thứ tự chạy" Style="{StaticResource Heading}" Margin="0,0,0,6"/>
+                        <WrapPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                            <Button Content="＋ Thêm" Command="{Binding AddNodeCommand}" Margin="0,0,6,6"/>
+                            <Button Content="✕ Xoá" Command="{Binding RemoveNodeCommand}" Margin="0,0,6,6"/>
+                            <Button Content="↑" Command="{Binding MoveUpCommand}" Width="34" Margin="0,0,6,6" ToolTip="Đưa lên"/>
+                            <Button Content="↓" Command="{Binding MoveDownCommand}" Width="34" Margin="0,0,6,6" ToolTip="Đưa xuống"/>
+                            <Button Content="Lấy node từ log CSV" Command="{Binding ImportNodesFromCsvCommand}" Margin="0,0,6,6"
+                                    ToolTip="Thêm các node_key có trong run đang chọn (theo thứ tự xuất hiện)"/>
+                            <Button Content="Nhập JSON…" Command="{Binding ImportWorkflowCommand}" Margin="0,0,6,6"/>
+                            <Button Content="Xuất JSON…" Command="{Binding ExportWorkflowCommand}" Margin="0,0,6,6"/>
+                        </WrapPanel>
+                        <ListBox ItemsSource="{Binding Workflow.Nodes}" SelectedItem="{Binding SelectedNode}"
+                                 BorderBrush="{StaticResource Line}" HorizontalContentAlignment="Stretch">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="2,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="28"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Order}" Foreground="{StaticResource Muted}" FontWeight="SemiBold"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding Display}" TextTrimming="CharacterEllipsis"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
+
+                    <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Margin="0,0,10,0">
+                            <TextBlock Text="Workflow" Style="{StaticResource Heading}" Margin="0,0,0,4"/>
+                            <TextBlock Text="Tên" Style="{StaticResource FieldLabel}" Margin="0,4,0,3"/>
+                            <TextBox Text="{Binding Workflow.Name, UpdateSourceTrigger=PropertyChanged}"/>
+                            <TextBlock Text="Mô tả tổng thể" Style="{StaticResource FieldLabel}"/>
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,3"
+                                       Text="Mục tiêu workflow, dữ liệu đầu vào, kết quả cuối cùng thế nào là đúng, quy tắc nghiệp vụ chung (vd: thuế 10%, retry tối đa 3 lần…). Agent đọc phần này khi phân tích từng node."/>
+                            <TextBox Style="{StaticResource MultiLine}" MinHeight="90"
+                                     Text="{Binding Workflow.Description, UpdateSourceTrigger=PropertyChanged}"/>
+
+                            <Separator Margin="0,16,0,0"/>
+                            <TextBlock Text="Node đang chọn" Style="{StaticResource Heading}"/>
+                            <StackPanel IsEnabled="{Binding HasSelectedNode}">
+                                <TextBlock Text="node_key  (phải trùng giá trị cột node_key trong log)" Style="{StaticResource FieldLabel}" Margin="0,4,0,3"/>
+                                <ComboBox IsEditable="True" ItemsSource="{Binding CsvNodeKeys}"
+                                          Text="{Binding SelectedNode.Key, UpdateSourceTrigger=PropertyChanged}"/>
+                                <TextBlock Text="Tên hiển thị" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding SelectedNode.Name, UpdateSourceTrigger=PropertyChanged}"/>
+                                <TextBlock Text="Ý nghĩa / nhiệm vụ của node" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Style="{StaticResource MultiLine}" Text="{Binding SelectedNode.Description, UpdateSourceTrigger=PropertyChanged}"/>
+                                <TextBlock Text="Input kỳ vọng" Style="{StaticResource FieldLabel}"/>
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,3"
+                                           Text="Node nhận dữ liệu gì, từ node nào, các trường bắt buộc."/>
+                                <TextBox Style="{StaticResource MultiLine}" Text="{Binding SelectedNode.Inputs, UpdateSourceTrigger=PropertyChanged}"/>
+                                <TextBlock Text="Output kỳ vọng" Style="{StaticResource FieldLabel}"/>
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,3"
+                                           Text="Node phải trả ra gì, ràng buộc/công thức giữa input và output."/>
+                                <TextBox Style="{StaticResource MultiLine}" Text="{Binding SelectedNode.Outputs, UpdateSourceTrigger=PropertyChanged}"/>
+                                <TextBlock Text="event_type kỳ vọng (tuỳ chọn)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding SelectedNode.EventTypes, UpdateSourceTrigger=PropertyChanged}"/>
+                                <TextBlock Text="Tiêu chí đạt / lưu ý thêm (tuỳ chọn)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Style="{StaticResource MultiLine}" Text="{Binding SelectedNode.Criteria, UpdateSourceTrigger=PropertyChanged}"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </TabItem>
+
+            <!-- ============ TAB 3: PHÂN TÍCH ============ -->
+            <TabItem Header="③ Phân tích" Padding="12,6">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="6"/>
+                        <RowDefinition Height="120"/>
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="320"/>
+                        <ColumnDefinition Width="14"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- danh sách node -->
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Top">
+                            <Button Content="▶ Phân tích tất cả node + tổng kết" Command="{Binding AnalyzeAllCommand}"
+                                    FontWeight="SemiBold" Margin="0,0,0,6" HorizontalContentAlignment="Left"/>
+                            <Button Content="Phân tích lại mục đang chọn" Command="{Binding AnalyzeSelectedCommand}"
+                                    Margin="0,0,0,6" HorizontalContentAlignment="Left"/>
+                            <DockPanel Margin="0,0,0,8">
+                                <Button DockPanel.Dock="Right" Content="Dừng" Command="{Binding CancelCommand}" Margin="6,0,0,0"/>
+                                <ProgressBar Height="18" Minimum="0" Maximum="1" Value="{Binding ProgressValue}"/>
+                            </DockPanel>
+                        </StackPanel>
+                        <WrapPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                            <Button Content="Xuất báo cáo (.md)" Command="{Binding ExportReportCommand}" Margin="0,0,6,6"/>
+                            <Button Content="Xoá kết quả run này" Command="{Binding DeleteResultsCommand}" Margin="0,0,6,6"/>
+                        </WrapPanel>
+                        <ListBox ItemsSource="{Binding Rows}" SelectedItem="{Binding SelectedRow}"
+                                 BorderBrush="{StaticResource Line}" HorizontalContentAlignment="Stretch">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="2,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="26"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding OrderText}" Foreground="{StaticResource Muted}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        <StackPanel Grid.Column="1" Margin="0,0,6,0">
+                                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding Subtitle}" Style="{StaticResource Hint}" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                        <Border Grid.Column="2" Style="{StaticResource Badge}"
+                                                Background="{Binding Verdict, Converter={StaticResource StatusBrush}}">
+                                            <TextBlock Text="{Binding Verdict, Converter={StaticResource VerdictLabel}}"
+                                                       Foreground="White" FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
+
+                    <!-- chi tiết kết quả -->
+                    <Border Grid.Column="2" BorderBrush="{StaticResource Line}" BorderThickness="1">
+                        <Grid>
+                            <TextBlock Text="Nạp log (tab ①), mô tả workflow (tab ②) rồi bấm “Phân tích tất cả node”. Kết quả từng node sẽ hiện ở đây."
+                                       Style="{StaticResource Hint}" Margin="16" FontSize="13"
+                                       Visibility="{Binding SelectedRow, Converter={StaticResource NullToVis}, ConverterParameter=invert}"/>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                          Visibility="{Binding SelectedRow, Converter={StaticResource NullToVis}}">
+                                <StackPanel Margin="16,12">
+                                    <TextBlock Text="{Binding SelectedRow.Title}" FontSize="17" FontWeight="SemiBold"/>
+                                    <TextBlock Text="{Binding CurrentSpecText}" Style="{StaticResource Hint}" Margin="0,4,0,0"
+                                               Visibility="{Binding CurrentSpecText, Converter={StaticResource NullToVis}}"/>
+
+                                    <TextBlock Text="Node này chưa được phân tích. Bấm “Phân tích lại mục đang chọn” hoặc “Phân tích tất cả”."
+                                               Margin="0,14,0,0" Foreground="{StaticResource Muted}"
+                                               Visibility="{Binding CurrentResult, Converter={StaticResource NullToVis}, ConverterParameter=invert}"/>
+
+                                    <StackPanel Visibility="{Binding CurrentResult, Converter={StaticResource NullToVis}}">
+                                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                            <Border Style="{StaticResource Badge}" Padding="10,3"
+                                                    Background="{Binding CurrentResult.Verdict, Converter={StaticResource StatusBrush}}">
+                                                <TextBlock Text="{Binding CurrentResult.Verdict, Converter={StaticResource VerdictLabel}}"
+                                                           Foreground="White" FontWeight="Bold" FontSize="14"/>
+                                            </Border>
+                                            <TextBlock VerticalAlignment="Center" Margin="12,0,0,0" Style="{StaticResource Hint}">
+                                                <Run Text="{Binding CurrentResult.EventCount, Mode=OneWay}"/><Run Text=" event · model "/><Run Text="{Binding CurrentResult.Model, Mode=OneWay}"/><Run Text=" · "/><Run Text="{Binding CurrentResult.TotalTokens, Mode=OneWay}"/><Run Text=" token"/>
+                                            </TextBlock>
+                                        </StackPanel>
+
+                                        <TextBlock Style="{StaticResource Hint}" Foreground="#C62828" FontWeight="SemiBold" Margin="0,8,0,0"
+                                                   Visibility="{Binding CurrentResult.UnverifiedEvidenceCount, Converter={StaticResource NullToVis}}">
+                                            <Run Text="⚠ "/><Run Text="{Binding CurrentResult.UnverifiedEvidenceCount, Mode=OneWay}"/><Run Text=" trích dẫn không khớp log (xem bảng Bằng chứng) — đừng tin các nhận định dựa trên chúng."/>
+                                        </TextBlock>
+
+                                        <TextBlock Text="Kết luận" Style="{StaticResource Heading}"/>
+                                        <TextBox Text="{Binding CurrentResult.Summary, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap"
+                                                 BorderThickness="0" Background="Transparent" Padding="0"/>
+
+                                        <TextBlock Text="Input quan sát được" Style="{StaticResource FieldLabel}"
+                                                   Visibility="{Binding CurrentResult.InputObserved, Converter={StaticResource NullToVis}}"/>
+                                        <TextBox Text="{Binding CurrentResult.InputObserved, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap"
+                                                 BorderThickness="0" Background="Transparent" Padding="0"
+                                                 Visibility="{Binding CurrentResult.InputObserved, Converter={StaticResource NullToVis}}"/>
+                                        <TextBlock Text="Output quan sát được" Style="{StaticResource FieldLabel}"
+                                                   Visibility="{Binding CurrentResult.OutputObserved, Converter={StaticResource NullToVis}}"/>
+                                        <TextBox Text="{Binding CurrentResult.OutputObserved, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap"
+                                                 BorderThickness="0" Background="Transparent" Padding="0"
+                                                 Visibility="{Binding CurrentResult.OutputObserved, Converter={StaticResource NullToVis}}"/>
+
+                                        <TextBlock Text="Các phép kiểm tra" Style="{StaticResource Heading}"
+                                                   Visibility="{Binding CurrentResult.Checks, Converter={StaticResource NullToVis}}"/>
+                                        <ItemsControl ItemsSource="{Binding CurrentResult.Checks}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid Margin="0,3">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="92"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Text="{Binding Status, Converter={StaticResource CheckLabel}}"
+                                                                   Foreground="{Binding Status, Converter={StaticResource StatusBrush}}" FontWeight="SemiBold"/>
+                                                        <StackPanel Grid.Column="1">
+                                                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding Detail}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding EvidenceText, StringFormat='Bằng chứng: {0}'}" Style="{StaticResource Hint}"
+                                                                       Visibility="{Binding EvidenceText, Converter={StaticResource NullToVis}}"/>
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+
+                                        <TextBlock Text="Vấn đề phát hiện" Style="{StaticResource Heading}"
+                                                   Visibility="{Binding CurrentResult.Issues, Converter={StaticResource NullToVis}}"/>
+                                        <ItemsControl ItemsSource="{Binding CurrentResult.Issues}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid Margin="0,3">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="92"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Style="{StaticResource Badge}" HorizontalAlignment="Left" VerticalAlignment="Top"
+                                                                Background="{Binding Severity, Converter={StaticResource StatusBrush}}">
+                                                            <TextBlock Text="{Binding Severity}" Foreground="White" FontSize="11" FontWeight="SemiBold"/>
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1">
+                                                            <TextBlock Text="{Binding Description}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding EvidenceText, StringFormat='Bằng chứng: {0}'}" Style="{StaticResource Hint}"
+                                                                       Visibility="{Binding EvidenceText, Converter={StaticResource NullToVis}}"/>
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+
+                                        <TextBlock Text="Bằng chứng trích từ log (bấm đúp để mở event)" Style="{StaticResource Heading}"
+                                                   Visibility="{Binding CurrentResult.Evidence, Converter={StaticResource NullToVis}}"/>
+                                        <DataGrid x:Name="EvidenceGrid" ItemsSource="{Binding CurrentResult.Evidence}" MaxHeight="360"
+                                                  MouseDoubleClick="EvidenceGrid_MouseDoubleClick"
+                                                  Visibility="{Binding CurrentResult.Evidence, Converter={StaticResource NullToVis}}"
+                                                  ScrollViewer.CanContentScroll="False">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="id" Binding="{Binding EventId}" Width="60"/>
+                                                <DataGridTextColumn Header="node__key" Binding="{Binding NodeKey}" Width="120"/>
+                                                <DataGridTextColumn Header="event__type" Binding="{Binding EventType}" Width="110"/>
+                                                <DataGridTemplateColumn Header="Đối chiếu log" Width="170">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0"
+                                                                       Foreground="{Binding Status, Converter={StaticResource StatusBrush}}"/>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTextColumn Header="Trích dẫn nguyên văn" Width="*">
+                                                    <DataGridTextColumn.Binding>
+                                                        <Binding Path="Quote"/>
+                                                    </DataGridTextColumn.Binding>
+                                                    <DataGridTextColumn.ElementStyle>
+                                                        <Style TargetType="TextBlock">
+                                                            <Setter Property="TextWrapping" Value="Wrap"/>
+                                                            <Setter Property="FontFamily" Value="{StaticResource MonoFont}"/>
+                                                            <Setter Property="FontSize" Value="12"/>
+                                                            <Setter Property="Margin" Value="4,2"/>
+                                                        </Style>
+                                                    </DataGridTextColumn.ElementStyle>
+                                                </DataGridTextColumn>
+                                                <DataGridTextColumn Header="Ghi chú" Binding="{Binding Note}" Width="200">
+                                                    <DataGridTextColumn.ElementStyle>
+                                                        <Style TargetType="TextBlock">
+                                                            <Setter Property="TextWrapping" Value="Wrap"/>
+                                                            <Setter Property="Margin" Value="4,2"/>
+                                                        </Style>
+                                                    </DataGridTextColumn.ElementStyle>
+                                                </DataGridTextColumn>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                    </StackPanel>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+                    </Border>
+
+                    <!-- nhật ký agent -->
+                    <GridSplitter Grid.Row="1" Grid.ColumnSpan="3" Height="6" HorizontalAlignment="Stretch" Background="Transparent"/>
+                    <DockPanel Grid.Row="2" Grid.ColumnSpan="3">
+                        <TextBlock DockPanel.Dock="Top" Text="Nhật ký agent (các tool đã gọi để đọc log)" Style="{StaticResource FieldLabel}" Margin="0,0,0,3"/>
+                        <TextBox x:Name="TraceBox" Text="{Binding TraceText, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True"
+                                 TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                 FontFamily="{StaticResource MonoFont}" FontSize="12" VerticalContentAlignment="Top"
+                                 TextChanged="TraceBox_TextChanged"/>
+                    </DockPanel>
+                </Grid>
+            </TabItem>
+
+            <!-- ============ TAB 4: CHAT ============ -->
+            <TabItem Header="④ Chat hỏi đáp" Padding="12,6">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <ScrollViewer x:Name="ChatScroll" VerticalScrollBarVisibility="Auto">
+                        <Grid>
+                            <TextBlock Style="{StaticResource Hint}" FontSize="13" Margin="8" TextWrapping="Wrap"
+                                       Visibility="{Binding ChatItems.Count, Converter={StaticResource NullToVis}, ConverterParameter=invert}"
+                                       Text="Hỏi về kết quả phân tích, ví dụ: “Node nào có vấn đề?”, “Vì sao tổng tiền sai?”, “Email xác nhận gửi cho ai?”. Agent sẽ tra cứu kết quả đã lưu trước, đọc lại log gốc khi cần, và PHẢI trích dẫn id event / kết quả. Ứng dụng kiểm tra từng trích dẫn có thật hay không."/>
+                            <ItemsControl ItemsSource="{Binding ChatItems}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Margin="0,0,0,10" Padding="12,8" CornerRadius="6" BorderThickness="1" BorderBrush="{StaticResource Line}">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="White"/>
+                                                    <Setter Property="Margin" Value="0,0,60,10"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsUser}" Value="True">
+                                                            <Setter Property="Background" Value="#EAF2FF"/>
+                                                            <Setter Property="Margin" Value="60,0,0,10"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <StackPanel>
+                                                <TextBlock FontWeight="SemiBold" Foreground="{StaticResource Muted}">
+                                                    <Run Text="{Binding Who, Mode=OneWay}"/><Run Text="  ·  "/><Run Text="{Binding Time, Mode=OneWay, StringFormat=HH:mm:ss}"/>
+                                                </TextBlock>
+                                                <TextBox Text="{Binding Text, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap"
+                                                         BorderThickness="0" Background="Transparent" Padding="0" Margin="0,4,0,0"/>
+                                                <Expander Header="{Binding CitationHeader}" Margin="0,8,0,0" IsExpanded="True"
+                                                          Visibility="{Binding HasCitations, Converter={StaticResource BoolToVis}}">
+                                                    <ItemsControl ItemsSource="{Binding Citations}" Margin="0,4,0,0">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate>
+                                                                <Button HorizontalContentAlignment="Left" Margin="0,0,0,3" Padding="8,3"
+                                                                        Command="{Binding DataContext.OpenCitationCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                        CommandParameter="{Binding}">
+                                                                    <TextBlock TextWrapping="Wrap">
+                                                                        <Run Text="{Binding Icon, Mode=OneWay}" FontWeight="Bold"/>
+                                                                        <Run Text="{Binding Raw, Mode=OneWay}" FontFamily="{StaticResource MonoFont}"/>
+                                                                        <Run Text="{Binding Label, Mode=OneWay}" Foreground="{StaticResource Muted}"/>
+                                                                    </TextBlock>
+                                                                </Button>
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
+                                                </Expander>
+                                                <Expander Header="{Binding TraceHeader}" Margin="0,4,0,0" FontSize="12"
+                                                          Visibility="{Binding HasTrace, Converter={StaticResource BoolToVis}}">
+                                                    <TextBox Text="{Binding TraceText, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                                                             FontFamily="{StaticResource MonoFont}" FontSize="11" MaxHeight="180"
+                                                             VerticalScrollBarVisibility="Auto"/>
+                                                </Expander>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </Grid>
+                    </ScrollViewer>
+
+                    <StackPanel Grid.Row="1" Margin="0,4,0,6">
+                        <TextBlock Text="{Binding ChatStatus}" Foreground="#0B5CAD" TextTrimming="CharacterEllipsis"
+                                   Visibility="{Binding ChatStatus, Converter={StaticResource NullToVis}}" Margin="0,0,0,4"/>
+                        <WrapPanel>
+                            <TextBlock Text="Gợi ý:" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <Button Content="Tóm tắt kết quả run này" Command="{Binding SuggestCommand}" CommandParameter="Tóm tắt kết quả kiểm định của run đang chọn: node nào đạt, node nào có vấn đề?" Padding="8,2"/>
+                            <Button Content="Lỗi nghiêm trọng nhất?" Command="{Binding SuggestCommand}" CommandParameter="Vấn đề nghiêm trọng nhất trong run này là gì? Trích dẫn event cụ thể." Padding="8,2"/>
+                            <Button Content="Dữ liệu bàn giao giữa node" Command="{Binding SuggestCommand}" CommandParameter="Dữ liệu có được bàn giao đúng giữa các node không? Chỉ ra chỗ sai lệch nếu có." Padding="8,2"/>
+                        </WrapPanel>
+                    </StackPanel>
+
+                    <DockPanel Grid.Row="2">
+                        <StackPanel DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Bottom">
+                            <Button Content="Gửi ⏎" Command="{Binding SendChatCommand}" FontWeight="SemiBold" Padding="18,8" Margin="0,0,0,6"/>
+                            <Button Content="Xoá chat" Command="{Binding ClearChatCommand}" Padding="18,4"/>
+                        </StackPanel>
+                        <TextBox x:Name="ChatInputBox" Text="{Binding ChatInput, UpdateSourceTrigger=PropertyChanged}"
+                                 AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64" MaxHeight="140"
+                                 VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"
+                                 PreviewKeyDown="ChatInput_PreviewKeyDown"/>
+                    </DockPanel>
+                </Grid>
+            </TabItem>
+
+            <!-- ============ TAB 5: LLM ============ -->
+            <TabItem Header="⑤ Cấu hình LLM" Padding="12,6">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="20,10" MaxWidth="780" HorizontalAlignment="Left">
+                        <TextBlock Text="Azure AI Foundry (hoặc endpoint tương thích OpenAI chat/completions)" Style="{StaticResource Heading}" Margin="0,0,0,2"/>
+                        <TextBlock Style="{StaticResource Hint}"
+                                   Text="Model cần hỗ trợ tool/function calling. Cấu hình tự lưu; API key được mã hoá bằng Windows DPAPI (chỉ tài khoản Windows này giải mã được)."/>
+
+                        <TextBlock Text="Endpoint URL" Style="{StaticResource FieldLabel}"/>
+                        <TextBox Text="{Binding Settings.Endpoint, UpdateSourceTrigger=PropertyChanged}"/>
+                        <TextBlock Style="{StaticResource Hint}" Margin="0,3,0,0"
+                                   Text="Chắc chắn nhất: dán nguyên URL kết thúc bằng /chat/completions (kèm ?api-version=… nếu Foundry yêu cầu). Hoặc chỉ dán URL gốc, ví dụ https://tên.openai.azure.com hoặc https://tên.services.ai.azure.com/openai/v1 — app tự ghép."/>
+                        <TextBlock Style="{StaticResource Hint}" Margin="0,3,0,0">
+                            <Run Text="URL sẽ gọi: "/><Run x:Name="ResolvedRun" FontFamily="{StaticResource MonoFont}"/>
+                        </TextBlock>
+
+                        <TextBlock Text="Model / deployment name" Style="{StaticResource FieldLabel}"/>
+                        <TextBox Text="{Binding Settings.Model, UpdateSourceTrigger=PropertyChanged}"/>
+
+                        <TextBlock Text="API key" Style="{StaticResource FieldLabel}"/>
+                        <PasswordBox x:Name="ApiKeyBox" Padding="4,3" PasswordChanged="ApiKeyBox_PasswordChanged"/>
+
+                        <Grid Margin="0,4,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="16"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="Cách gửi API key" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox ItemsSource="{Binding AuthModes}" SelectedItem="{Binding Settings.Auth}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="api-version (khi tự ghép URL Azure)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding Settings.ApiVersion, UpdateSourceTrigger=PropertyChanged}"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <Separator Margin="0,18,0,0"/>
+                        <TextBlock Text="Tuỳ chọn nâng cao" Style="{StaticResource Heading}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="16"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="16"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="Timeout mỗi lần gọi (giây)" Style="{StaticResource FieldLabel}" Margin="0,0,0,3"/>
+                                <TextBox Text="{Binding Settings.TimeoutSeconds, UpdateSourceTrigger=LostFocus}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Số vòng tool tối đa / lần" Style="{StaticResource FieldLabel}" Margin="0,0,0,3"/>
+                                <TextBox Text="{Binding Settings.MaxToolSteps, UpdateSourceTrigger=LostFocus}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="4">
+                                <TextBlock Text="Max output tokens (0 = mặc định)" Style="{StaticResource FieldLabel}" Margin="0,0,0,3"/>
+                                <TextBox Text="{Binding Settings.MaxOutputTokens, UpdateSourceTrigger=LostFocus}"/>
+                            </StackPanel>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="16"/>
+                                <ColumnDefinition Width="2*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="Temperature (để trống = mặc định)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding Settings.Temperature, UpdateSourceTrigger=LostFocus, TargetNullValue=''}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Ngôn ngữ trả lời của agent" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding Settings.OutputLanguage, UpdateSourceTrigger=PropertyChanged}"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
+                            <Button Content="Kiểm tra kết nối" Command="{Binding TestConnectionCommand}" FontWeight="SemiBold"/>
+                        </StackPanel>
+                        <TextBox Text="{Binding TestResult, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
+                                 Margin="0,8,0,0" MinHeight="60" BorderThickness="0" Background="Transparent" Padding="0"
+                                 Visibility="{Binding TestResult, Converter={StaticResource NullToVis}}"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <Border Grid.Row="2" Background="{StaticResource PanelBg}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="10,4">
+            <TextBlock Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}"/>
+        </Border>
+    </Grid>
+</Window>

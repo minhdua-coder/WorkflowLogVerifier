@@ -1,0 +1,51 @@
+{
+  "Name": "Xử lý đơn hàng",
+  "Description": "Workflow nhận một đơn hàng từ API, kiểm tra hợp lệ, giữ hàng trong kho, tính giá (thuế VAT 10%) rồi gửi email xác nhận cho khách. Kết quả cuối đúng khi: đơn hàng hợp lệ được giữ đủ số lượng, total = subtotal + tax, và email xác nhận gửi tới ĐÚNG email của khách với đúng total.",
+  "Nodes": [
+    {
+      "Key": "receive_order",
+      "Name": "Nhận đơn hàng",
+      "Description": "Nhận payload thô từ API và chuẩn hoá thành đơn hàng nội bộ.",
+      "Inputs": "raw: {orderId, customer, email, lines[{sku, quantity, price}]}",
+      "Outputs": "{order_id, customer_id, email, items[{sku, qty, unit_price}], currency}. Mỗi line đầu vào phải thành đúng 1 item (đúng sku, qty, unit_price).",
+      "EventTypes": "node_started, node_input, node_output, node_completed",
+      "Criteria": "Không mất line nào; email giữ nguyên."
+    },
+    {
+      "Key": "validate_order",
+      "Name": "Kiểm tra hợp lệ",
+      "Description": "Kiểm tra đơn hàng: có item, qty > 0, unit_price > 0.",
+      "Inputs": "order_id, items[] (lấy từ output của receive_order)",
+      "Outputs": "{valid: bool, errors: []}. Nếu có item unit_price <= 0 thì valid phải = false và errors phải mô tả.",
+      "EventTypes": "node_started, node_input, node_output, node_completed",
+      "Criteria": "Input phải khớp output của receive_order."
+    },
+    {
+      "Key": "check_inventory",
+      "Name": "Kiểm tra & giữ hàng",
+      "Description": "Gọi inventory-service để giữ hàng cho từng item.",
+      "Inputs": "items[]",
+      "Outputs": "{all_available: bool, reservations[{sku, reserved, stock_left}]}. reserved phải bằng đúng qty của item.",
+      "EventTypes": "node_started, node_input, node_output, node_completed (có thể có node_error + node_retry)",
+      "Criteria": "Nếu có lỗi/timeout thì retry phải thành công và kết quả cuối vẫn đúng số lượng."
+    },
+    {
+      "Key": "calculate_price",
+      "Name": "Tính giá",
+      "Description": "Tính subtotal, thuế 10%, total.",
+      "Inputs": "items[], reservations",
+      "Outputs": "{subtotal, tax_rate, tax, total, currency}. subtotal = Σ qty×unit_price; tax = subtotal×tax_rate; total = subtotal + tax.",
+      "EventTypes": "node_started, node_input, node_output, node_completed",
+      "Criteria": "Kiểm tra từng phép tính số học."
+    },
+    {
+      "Key": "send_confirmation",
+      "Name": "Gửi email xác nhận",
+      "Description": "Gửi email xác nhận đơn hàng cho khách.",
+      "Inputs": "order_id, email của khách, total (từ calculate_price)",
+      "Outputs": "{status: 'sent', message_id, to, total}. 'to' phải trùng email khách ở receive_order; total phải trùng total ở calculate_price.",
+      "EventTypes": "node_started, node_input, node_output, node_completed",
+      "Criteria": "Email đúng người nhận."
+    }
+  ]
+}

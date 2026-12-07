@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net$(NetVer)-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\App\WorkflowLogVerifier.csproj" />
+    <ProjectReference Include="..\..\src\Core\WorkflowLogVerifier.Core.csproj" />
+  </ItemGroup>
+</Project>

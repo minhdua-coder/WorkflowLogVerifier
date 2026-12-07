@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <!-- Mặc định build cho .NET 10. Có thể ghi đè khi máy chưa có SDK 10: dotnet build -p:NetVer=8.0 -->
+    <NetVer Condition="'$(NetVer)' == ''">10.0</NetVer>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

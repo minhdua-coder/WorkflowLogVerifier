@@ -1,0 +1,912 @@
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
+using System.IO;
+using System.Text;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using WorkflowLogVerifier.Core;
+using WorkflowLogVerifier.Core.Analysis;
+using WorkflowLogVerifier.Core.Llm;
+using WorkflowLogVerifier.Core.Models;
+
+namespace WorkflowLogVerifier.App;
+
+/// <summary>Một dòng trong danh sách node ở tab Phân tích.</summary>
+public sealed class NodeRowVm : ObservableObject
+{
+    public string Key { get; init; } = "";
+    public string Name { get; init; } = "";
+    public string OrderText { get; init; } = "";
+    public int EventCount { get; init; }
+    public bool IsWorkflow => Key == NodeResult.WorkflowKey;
+    public NodeResult? Result { get; init; }
+    public Verdict? Verdict => Result?.Verdict;
+    public string Title => IsWorkflow ? "Tổng kết workflow" : Key;
+    public string Subtitle => IsWorkflow ? "kết luận toàn bộ run" : $"{Name}".Trim();
+}
+
+public sealed class ChatItemVm
+{
+    public bool IsUser { get; init; }
+    public string Who => IsUser ? "Bạn" : "Agent";
+    public string Text { get; init; } = "";
+    public DateTime Time { get; init; }
+    public List<Citation> Citations { get; init; } = new();
+    public string TraceText { get; init; } = "";
+    public bool HasTrace => TraceText.Length > 0;
+    public string TraceHeader => $"Các bước tra cứu của agent ({TraceText.Count(c => c == '\n') + 1})";
+    public bool HasCitations => Citations.Count > 0;
+    public int InvalidCitations => Citations.Count(c => !c.Valid);
+    public string CitationHeader => InvalidCitations == 0
+        ? $"Nguồn trích dẫn ({Citations.Count}) — mọi trích dẫn đều tồn tại trong log/kết quả đã lưu"
+        : $"Nguồn trích dẫn ({Citations.Count}) — ⚠ {InvalidCitations} trích dẫn KHÔNG tồn tại, đừng tin câu đó";
+}
+
+public sealed class MainViewModel : ObservableObject
+{
+    public const string AllLabel = "(tất cả)";
+    const int MaxGridRows = 3000;
+
+    readonly Dispatcher _ui = Application.Current.Dispatcher;
+    readonly DispatcherTimer _saveTimer = new() { Interval = TimeSpan.FromMilliseconds(900) };
+    readonly DispatcherTimer _settingsTimer = new() { Interval = TimeSpan.FromMilliseconds(700) };
+
+    ProjectData _project = new();
+    string _projectPath = Storage.DefaultProjectPath;
+    LogStore _logs = LogStore.Empty;
+    CancellationTokenSource? _cts;
+    bool _suppress;
+
+    public MainViewModel()
+    {
+        var (settings, last) = Storage.LoadSettings();
+        Settings = settings;
+        Results = new ResultRepository(_project.Results);
+        Results.Changed += OnResultsChanged;
+
+        _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); SaveProjectNow(); };
+        _settingsTimer.Tick += (_, _) => { _settingsTimer.Stop(); SaveSettingsNow(); };
+        Settings.PropertyChanged += (_, _) => { _settingsTimer.Stop(); _settingsTimer.Start(); };
+
+        // Commands
+        PickCsvCommand = new AsyncCommand(PickCsvAsync, () => IsIdle);
+        NewProjectCommand = new RelayCommand(NewProject, () => IsIdle);
+        OpenProjectCommand = new AsyncCommand(OpenProjectAsync, () => IsIdle);
+        SaveProjectAsCommand = new RelayCommand(SaveProjectAs);
+
+        AddNodeCommand = new RelayCommand(AddNode, () => IsIdle);
+        RemoveNodeCommand = new RelayCommand(RemoveNode, () => IsIdle && SelectedNode != null);
+        MoveUpCommand = new RelayCommand(() => MoveNode(-1), () => IsIdle && SelectedNode != null);
+        MoveDownCommand = new RelayCommand(() => MoveNode(1), () => IsIdle && SelectedNode != null);
+        ImportNodesFromCsvCommand = new RelayCommand(ImportNodesFromCsv, () => IsIdle && SelectedRun != null);
+        ImportWorkflowCommand = new RelayCommand(ImportWorkflow, () => IsIdle);
+        ExportWorkflowCommand = new RelayCommand(ExportWorkflow);
+
+        AnalyzeAllCommand = new AsyncCommand(AnalyzeAllAsync, () => IsIdle);
+        AnalyzeSelectedCommand = new AsyncCommand(AnalyzeSelectedAsync, () => IsIdle && SelectedRow != null);
+        CancelCommand = new RelayCommand(() => _cts?.Cancel(), () => !IsIdle);
+        DeleteResultsCommand = new RelayCommand(DeleteResults, () => IsIdle && SelectedRun != null);
+        ExportReportCommand = new RelayCommand(ExportReport, () => SelectedRun != null);
+        OpenEvidenceCommand = new RelayCommand(p => { if (p is EvidenceItem e) OpenEvent(e.EventId, e.RunId); });
+
+        SendChatCommand = new AsyncCommand(SendChatAsync, () => !IsChatBusy && !string.IsNullOrWhiteSpace(ChatInput));
+        ClearChatCommand = new RelayCommand(ClearChat, () => !IsChatBusy);
+        OpenCitationCommand = new RelayCommand(p => { if (p is Citation c) OpenCitation(c); });
+        SuggestCommand = new RelayCommand(p => ChatInput = p?.ToString() ?? "");
+
+        TestConnectionCommand = new AsyncCommand(TestConnectionAsync);
+
+        Workflow.PropertyChanged += OnWorkflowChanged;
+        HookWorkflow();
+        _ = StartupAsync(last);
+    }
+
+    // ================================================================ khởi động / project
+
+    async Task StartupAsync(string? last)
+    {
+        var path = last != null && File.Exists(last) ? last : Storage.DefaultProjectPath;
+        if (File.Exists(path))
+        {
+            try { await LoadProjectAsync(path); return; }
+            catch (Exception ex) { StatusText = "Không mở được project gần nhất: " + ex.Message; }
+        }
+        SelectedNode = Workflow.Nodes.FirstOrDefault();
+    }
+
+    public LlmSettings Settings { get; }
+    public AuthMode[] AuthModes { get; } = Enum.GetValues<AuthMode>();
+    public ResultRepository Results { get; private set; }
+    public WorkflowDefinition Workflow => _project.Workflow;
+
+    string _statusText = "Sẵn sàng. Bắt đầu bằng việc chọn file CSV ở tab ①.";
+    public string StatusText { get => _statusText; set => Set(ref _statusText, value); }
+
+    public string WindowTitle => $"Workflow Log Verifier — {Path.GetFileName(_projectPath)}";
+    public string ProjectPath => _projectPath;
+
+    int _tab;
+    public int SelectedTabIndex
+    {
+        get => _tab;
+        set { if (Set(ref _tab, value) && value == 2) RebuildRows(); }
+    }
+
+    bool _isBusy;
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set
+        {
+            if (Set(ref _isBusy, value))
+            {
+                Raise(nameof(IsIdle));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+    }
+    public bool IsIdle => !_isBusy;
+
+    void MarkDirty()
+    {
+        _saveTimer.Stop();
+        _saveTimer.Start();
+    }
+
+    void SaveProjectNow()
+    {
+        try
+        {
+            Storage.SaveProject(_project, _projectPath);
+            SaveSettingsNow();
+        }
+        catch (Exception ex) { StatusText = "Không lưu được project: " + ex.Message; }
+    }
+
+    void SaveSettingsNow()
+    {
+        try { Storage.SaveSettings(Settings, _projectPath); }
+        catch { /* bỏ qua */ }
+    }
+
+    public void Shutdown()
+    {
+        _saveTimer.Stop();
+        _settingsTimer.Stop();
+        SaveProjectNow();
+    }
+
+    void NewProject()
+    {
+        var dlg = new SaveFileDialog
+        {
+            Title = "Tạo project mới",
+            Filter = "Workflow Log Verifier project (*.wfv.json)|*.wfv.json",
+            FileName = "project.wfv.json"
+        };
+        if (dlg.ShowDialog() != true) return;
+        SaveProjectNow();
+        UseProject(new ProjectData(), dlg.FileName);
+        SaveProjectNow();
+        StatusText = "Đã tạo project mới.";
+    }
+
+    async Task OpenProjectAsync()
+    {
+        var dlg = new OpenFileDialog { Title = "Mở project", Filter = "Project (*.wfv.json;*.json)|*.wfv.json;*.json" };
+        if (dlg.ShowDialog() != true) return;
+        SaveProjectNow();
+        await LoadProjectAsync(dlg.FileName);
+    }
+
+    void SaveProjectAs()
+    {
+        var dlg = new SaveFileDialog
+        {
+            Title = "Lưu project thành…",
+            Filter = "Workflow Log Verifier project (*.wfv.json)|*.wfv.json",
+            FileName = Path.GetFileName(_projectPath)
+        };
+        if (dlg.ShowDialog() != true) return;
+        _projectPath = dlg.FileName;
+        Raise(nameof(WindowTitle));
+        Raise(nameof(ProjectPath));
+        SaveProjectNow();
+        StatusText = "Đã lưu: " + _projectPath;
+    }
+
+    async Task LoadProjectAsync(string path)
+    {
+        var p = Storage.LoadProject(path);
+        UseProject(p, path);
+        StatusText = "Đã mở project: " + path;
+        if (!string.IsNullOrWhiteSpace(p.CsvPath))
+        {
+            if (File.Exists(p.CsvPath)) await LoadCsvAsync(p.CsvPath, silent: true);
+            else CsvStatus = $"Không tìm thấy file CSV đã dùng trước đó: {p.CsvPath}. Hãy chọn lại.";
+        }
+    }
+
+    void UseProject(ProjectData p, string path)
+    {
+        Results.Changed -= OnResultsChanged;
+        Workflow.PropertyChanged -= OnWorkflowChanged;
+        Workflow.Nodes.CollectionChanged -= OnNodesCollectionChanged;
+        foreach (var n in Workflow.Nodes) n.PropertyChanged -= OnNodeChanged;
+
+        _project = p;
+        _projectPath = path;
+        _logs = LogStore.Empty;
+        Results = new ResultRepository(_project.Results);
+        Results.Changed += OnResultsChanged;
+        Workflow.PropertyChanged += OnWorkflowChanged;
+        HookWorkflow();
+
+        Runs.Clear();
+        FilteredEvents = new ObservableCollection<LogEvent>();
+        CsvStatus = "";
+        CsvPathText = p.CsvPath ?? "";
+        SelectedNode = Workflow.Nodes.FirstOrDefault();
+        RebuildRows();
+        RebuildChat();
+        TraceText = "";
+        Raise(nameof(Workflow));
+        Raise(nameof(Results));
+        Raise(nameof(WindowTitle));
+        Raise(nameof(ProjectPath));
+    }
+
+    void HookWorkflow()
+    {
+        Workflow.Nodes.CollectionChanged += OnNodesCollectionChanged;
+        foreach (var n in Workflow.Nodes) n.PropertyChanged += OnNodeChanged;
+    }
+
+    void OnWorkflowChanged(object? s, PropertyChangedEventArgs e) => MarkDirty();
+
+    void OnNodeChanged(object? s, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(NodeSpec.Order) && e.PropertyName != nameof(NodeSpec.Display)) MarkDirty();
+    }
+
+    void OnNodesCollectionChanged(object? s, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.OldItems != null) foreach (NodeSpec n in e.OldItems) n.PropertyChanged -= OnNodeChanged;
+        if (e.NewItems != null) foreach (NodeSpec n in e.NewItems) n.PropertyChanged += OnNodeChanged;
+        MarkDirty();
+        if (SelectedTabIndex == 2 && IsIdle) RebuildRows();
+    }
+
+    // ================================================================ Tab 1: log CSV
+
+    public ICommand PickCsvCommand { get; }
+    public ICommand NewProjectCommand { get; }
+    public ICommand OpenProjectCommand { get; }
+    public ICommand SaveProjectAsCommand { get; }
+
+    string _csvPathText = "";
+    public string CsvPathText { get => _csvPathText; set => Set(ref _csvPathText, value); }
+    string _csvStatus = "";
+    public string CsvStatus { get => _csvStatus; set => Set(ref _csvStatus, value); }
+
+    public ObservableCollection<RunInfo> Runs { get; } = new();
+    public ObservableCollection<string> CsvNodeKeys { get; } = new();
+    public ObservableCollection<string> NodeFilterOptions { get; } = new() { AllLabel };
+    public ObservableCollection<string> TypeFilterOptions { get; } = new() { AllLabel };
+
+    RunInfo? _selectedRun;
+    public RunInfo? SelectedRun
+    {
+        get => _selectedRun;
+        set
+        {
+            if (!Set(ref _selectedRun, value)) return;
+            _project.SelectedRunId = value?.RunId;
+            MarkDirty();
+            RefreshFilterOptions();
+            ApplyEventFilter();
+            RebuildRows();
+            RebuildChat();
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+
+    string _nodeFilter = AllLabel, _typeFilter = AllLabel, _textFilter = "";
+    public string NodeFilter { get => _nodeFilter; set { if (Set(ref _nodeFilter, value ?? AllLabel) && !_suppress) ApplyEventFilter(); } }
+    public string TypeFilter { get => _typeFilter; set { if (Set(ref _typeFilter, value ?? AllLabel) && !_suppress) ApplyEventFilter(); } }
+    public string TextFilter { get => _textFilter; set { if (Set(ref _textFilter, value ?? "")) ApplyEventFilter(); } }
+
+    ObservableCollection<LogEvent> _filtered = new();
+    public ObservableCollection<LogEvent> FilteredEvents { get => _filtered; private set => Set(ref _filtered, value); }
+
+    string _filterInfo = "";
+    public string FilterInfo { get => _filterInfo; set => Set(ref _filterInfo, value); }
+
+    LogEvent? _selectedEvent;
+    public LogEvent? SelectedEvent
+    {
+        get => _selectedEvent;
+        set { if (Set(ref _selectedEvent, value)) Raise(nameof(SelectedEventText)); }
+    }
+
+    public string SelectedEventText => SelectedEvent == null
+        ? "Chọn một dòng log để xem payload đầy đủ."
+        : $"id: {SelectedEvent.Id}\nworkflow_run_id: {SelectedEvent.WorkflowRunId}\nnode_key: {SelectedEvent.NodeKey}\nevent_type: {SelectedEvent.EventType}\ncreate_at: {SelectedEvent.CreatedAtRaw}\n(dòng CSV số {SelectedEvent.RowNumber})\n\n{JsonUtil.PrettyJson(SelectedEvent.PayloadJson)}";
+
+    async Task PickCsvAsync()
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "Chọn file CSV log",
+            Filter = "CSV (*.csv;*.txt)|*.csv;*.txt|Tất cả|*.*"
+        };
+        if (dlg.ShowDialog() != true) return;
+        await LoadCsvAsync(dlg.FileName, silent: false);
+    }
+
+    public async Task LoadCsvAsync(string path, bool silent)
+    {
+        IsBusy = true;
+        CsvStatus = "Đang đọc " + path + " …";
+        try
+        {
+            var (store, res) = await Task.Run(() =>
+            {
+                var r = CsvLogReader.Load(path);
+                return (new LogStore(r.Events), r);
+            });
+            _logs = store;
+            _project.CsvPath = path;
+            CsvPathText = path;
+            Runs.Clear();
+            foreach (var r in store.Runs) Runs.Add(r);
+            var warn = res.Warnings.Count > 0 ? "  ⚠ " + string.Join(" ", res.Warnings) : "";
+            CsvStatus = $"Đã nạp {res.Events.Count:N0} dòng, {store.Runs.Count} run (dấu phân cách '{(res.Delimiter == '\t' ? "TAB" : res.Delimiter.ToString())}').{warn}";
+            StatusText = CsvStatus;
+            var wanted = _project.SelectedRunId;
+            SelectedRun = Runs.FirstOrDefault(r => r.RunId == wanted) ?? Runs.FirstOrDefault();
+            RefreshCsvNodeKeys();
+            RebuildChat();
+            MarkDirty();
+        }
+        catch (Exception ex)
+        {
+            CsvStatus = "Lỗi đọc CSV: " + ex.Message;
+            if (!silent) MessageBox.Show(ex.Message, "Không đọc được CSV", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally { IsBusy = false; }
+    }
+
+    void RefreshCsvNodeKeys()
+    {
+        CsvNodeKeys.Clear();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in _logs.Runs)
+            foreach (var k in r.NodeKeys)
+                if (seen.Add(k)) CsvNodeKeys.Add(k);
+    }
+
+    void RefreshFilterOptions()
+    {
+        _suppress = true;
+        try
+        {
+            NodeFilterOptions.Clear();
+            TypeFilterOptions.Clear();
+            NodeFilterOptions.Add(AllLabel);
+            TypeFilterOptions.Add(AllLabel);
+            if (SelectedRun != null)
+            {
+                foreach (var k in SelectedRun.NodeKeys) NodeFilterOptions.Add(k);
+                foreach (var t in _logs.GetRunEvents(SelectedRun.RunId).Select(e => e.EventType).Distinct().OrderBy(x => x))
+                    TypeFilterOptions.Add(t);
+            }
+            NodeFilter = AllLabel;
+            TypeFilter = AllLabel;
+        }
+        finally { _suppress = false; }
+    }
+
+    void ApplyEventFilter()
+    {
+        IEnumerable<LogEvent> src = SelectedRun != null ? _logs.GetRunEvents(SelectedRun.RunId) : _logs.AllEvents;
+        if (NodeFilter != AllLabel) src = src.Where(e => LogStore.KeyEquals(e.NodeKey, NodeFilter));
+        if (TypeFilter != AllLabel) src = src.Where(e => e.EventType == TypeFilter);
+        if (!string.IsNullOrWhiteSpace(TextFilter))
+        {
+            var t = TextFilter.Trim();
+            src = src.Where(e => e.PayloadJson.Contains(t, StringComparison.OrdinalIgnoreCase)
+                              || e.EventType.Contains(t, StringComparison.OrdinalIgnoreCase)
+                              || e.Id == t);
+        }
+        var all = src.ToList();
+        FilteredEvents = new ObservableCollection<LogEvent>(all.Take(MaxGridRows));
+        FilterInfo = all.Count > MaxGridRows
+            ? $"Hiển thị {MaxGridRows:N0}/{all.Count:N0} event (thu hẹp bộ lọc để xem phần còn lại) — sắp xếp theo thời gian"
+            : $"{all.Count:N0} event — sắp xếp theo thời gian";
+    }
+
+    public void OpenEvent(string id, string? runId)
+    {
+        var e = _logs.FindById(id, runId ?? SelectedRun?.RunId);
+        if (e == null)
+        {
+            MessageBox.Show($"Không có event id '{id}' trong log đang nạp.", "Không tìm thấy", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        new EventDetailWindow(e) { Owner = Application.Current.MainWindow }.Show();
+    }
+
+    // ================================================================ Tab 2: workflow
+
+    public ICommand AddNodeCommand { get; }
+    public ICommand RemoveNodeCommand { get; }
+    public ICommand MoveUpCommand { get; }
+    public ICommand MoveDownCommand { get; }
+    public ICommand ImportNodesFromCsvCommand { get; }
+    public ICommand ImportWorkflowCommand { get; }
+    public ICommand ExportWorkflowCommand { get; }
+
+    NodeSpec? _selectedNode;
+    public NodeSpec? SelectedNode
+    {
+        get => _selectedNode;
+        set { if (Set(ref _selectedNode, value)) Raise(nameof(HasSelectedNode)); }
+    }
+    public bool HasSelectedNode => SelectedNode != null;
+
+    void AddNode()
+    {
+        var n = new NodeSpec { Key = "", Name = "Node mới" };
+        var idx = SelectedNode != null ? Workflow.Nodes.IndexOf(SelectedNode) + 1 : Workflow.Nodes.Count;
+        Workflow.Nodes.Insert(idx, n);
+        SelectedNode = n;
+    }
+
+    void RemoveNode()
+    {
+        if (SelectedNode == null) return;
+        var i = Workflow.Nodes.IndexOf(SelectedNode);
+        Workflow.Nodes.Remove(SelectedNode);
+        SelectedNode = Workflow.Nodes.Count == 0 ? null : Workflow.Nodes[Math.Min(i, Workflow.Nodes.Count - 1)];
+    }
+
+    void MoveNode(int delta)
+    {
+        if (SelectedNode == null) return;
+        var i = Workflow.Nodes.IndexOf(SelectedNode);
+        var j = i + delta;
+        if (j < 0 || j >= Workflow.Nodes.Count) return;
+        var n = SelectedNode;
+        Workflow.Nodes.Move(i, j);
+        SelectedNode = n;
+    }
+
+    void ImportNodesFromCsv()
+    {
+        if (SelectedRun == null) return;
+        var added = 0;
+        foreach (var k in SelectedRun.NodeKeys)
+            if (Workflow.Find(k) == null)
+            {
+                Workflow.Nodes.Add(new NodeSpec { Key = k, Name = k });
+                added++;
+            }
+        SelectedNode ??= Workflow.Nodes.FirstOrDefault();
+        StatusText = $"Đã thêm {added} node từ log của run '{SelectedRun.RunId}' (theo thứ tự xuất hiện). Hãy điền ý nghĩa, input, output cho từng node.";
+    }
+
+    void ImportWorkflow()
+    {
+        var dlg = new OpenFileDialog { Title = "Nhập định nghĩa workflow", Filter = "JSON (*.json)|*.json" };
+        if (dlg.ShowDialog() != true) return;
+        try
+        {
+            var wf = Storage.LoadWorkflow(dlg.FileName);
+            if (Workflow.Nodes.Count > 0 &&
+                MessageBox.Show("Thay thế định nghĩa workflow hiện tại?", "Nhập workflow", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                return;
+            Workflow.Name = wf.Name;
+            Workflow.Description = wf.Description;
+            Workflow.Nodes.Clear();
+            foreach (var n in wf.Nodes.ToList()) Workflow.Nodes.Add(n);
+            SelectedNode = Workflow.Nodes.FirstOrDefault();
+            StatusText = $"Đã nhập workflow '{wf.Name}' ({wf.Nodes.Count} node).";
+        }
+        catch (Exception ex) { MessageBox.Show(ex.Message, "Không đọc được workflow", MessageBoxButton.OK, MessageBoxImage.Warning); }
+    }
+
+    void ExportWorkflow()
+    {
+        var dlg = new SaveFileDialog { Title = "Xuất định nghĩa workflow", Filter = "JSON (*.json)|*.json", FileName = "workflow.json" };
+        if (dlg.ShowDialog() != true) return;
+        Storage.SaveWorkflow(Workflow, dlg.FileName);
+        StatusText = "Đã xuất workflow: " + dlg.FileName;
+    }
+
+    // ================================================================ Tab 3: phân tích
+
+    public ICommand AnalyzeAllCommand { get; }
+    public ICommand AnalyzeSelectedCommand { get; }
+    public ICommand CancelCommand { get; }
+    public ICommand DeleteResultsCommand { get; }
+    public ICommand ExportReportCommand { get; }
+    public ICommand OpenEvidenceCommand { get; }
+
+    public ObservableCollection<NodeRowVm> Rows { get; } = new();
+
+    NodeRowVm? _selectedRow;
+    public NodeRowVm? SelectedRow
+    {
+        get => _selectedRow;
+        set
+        {
+            if (!Set(ref _selectedRow, value)) return;
+            Raise(nameof(CurrentResult));
+            Raise(nameof(CurrentSpecText));
+            Raise(nameof(HasNoResult));
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+
+    public NodeResult? CurrentResult => SelectedRow?.Result;
+    public bool HasNoResult => SelectedRow != null && SelectedRow.Result == null;
+
+    public string CurrentSpecText
+    {
+        get
+        {
+            if (SelectedRow == null) return "";
+            if (SelectedRow.IsWorkflow) return Workflow.Description;
+            var n = Workflow.Find(SelectedRow.Key);
+            if (n == null) return "";
+            var sb = new StringBuilder();
+            if (!string.IsNullOrWhiteSpace(n.Description)) sb.AppendLine("Ý nghĩa: " + n.Description);
+            if (!string.IsNullOrWhiteSpace(n.Inputs)) sb.AppendLine("Input kỳ vọng: " + n.Inputs);
+            if (!string.IsNullOrWhiteSpace(n.Outputs)) sb.AppendLine("Output kỳ vọng: " + n.Outputs);
+            if (!string.IsNullOrWhiteSpace(n.Criteria)) sb.AppendLine("Tiêu chí: " + n.Criteria);
+            return sb.ToString().TrimEnd();
+        }
+    }
+
+    string _traceText = "";
+    public string TraceText { get => _traceText; set => Set(ref _traceText, value); }
+
+    double _progress;
+    public double ProgressValue { get => _progress; set => Set(ref _progress, value); }
+    string _progressText = "";
+    public string ProgressText { get => _progressText; set => Set(ref _progressText, value); }
+
+    void OnResultsChanged()
+    {
+        _ui.BeginInvoke(() =>
+        {
+            RebuildRows();
+            MarkDirty();
+        });
+    }
+
+    void RebuildRows()
+    {
+        var keep = SelectedRow?.Key;
+        Rows.Clear();
+        var run = SelectedRun?.RunId;
+        if (run == null)
+        {
+            SelectedRow = null;
+            return;
+        }
+        Rows.Add(new NodeRowVm
+        {
+            Key = NodeResult.WorkflowKey,
+            OrderText = "★",
+            Result = Results.Get(run, NodeResult.WorkflowKey),
+            EventCount = SelectedRun!.EventCount
+        });
+        foreach (var n in Workflow.Nodes)
+            Rows.Add(new NodeRowVm
+            {
+                Key = n.Key,
+                Name = n.Name,
+                OrderText = n.Order.ToString(),
+                Result = Results.Get(run, n.Key),
+                EventCount = _logs.GetNodeEvents(run, n.Key).Count
+            });
+        SelectedRow = Rows.FirstOrDefault(r => keep != null && r.Key == keep) ?? Rows.FirstOrDefault();
+        // buộc cập nhật panel chi tiết khi kết quả thay đổi mà selection giữ nguyên key
+        Raise(nameof(CurrentResult));
+        Raise(nameof(HasNoResult));
+        Raise(nameof(CurrentSpecText));
+    }
+
+    bool Preflight(out string runId)
+    {
+        runId = SelectedRun?.RunId ?? "";
+        if (_logs.AllEvents.Count == 0 || SelectedRun == null)
+        {
+            MessageBox.Show("Hãy nạp file CSV và chọn một run trước (tab ①).", "Thiếu log", MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
+        if (Workflow.Nodes.Count == 0 || Workflow.Nodes.Any(n => string.IsNullOrWhiteSpace(n.Key)))
+        {
+            MessageBox.Show("Hãy mô tả workflow (tab ②): cần ít nhất một node và mọi node đều có node_key.", "Thiếu workflow", MessageBoxButton.OK, MessageBoxImage.Information);
+            SelectedTabIndex = 1;
+            return false;
+        }
+        if (!LlmReady()) return false;
+        return true;
+    }
+
+    bool LlmReady()
+    {
+        if (string.IsNullOrWhiteSpace(Settings.Endpoint) || string.IsNullOrWhiteSpace(Settings.Model) || string.IsNullOrWhiteSpace(Settings.ApiKey))
+        {
+            MessageBox.Show("Hãy nhập Endpoint URL, Model và API key ở tab ⑤.", "Chưa cấu hình LLM", MessageBoxButton.OK, MessageBoxImage.Information);
+            SelectedTabIndex = 4;
+            return false;
+        }
+        return true;
+    }
+
+    void AppendTrace(string s)
+    {
+        TraceText += (TraceText.Length > 0 ? "\n" : "") + $"{DateTime.Now:HH:mm:ss}  {s}";
+        if (TraceText.Length > 200_000) TraceText = TraceText[^150_000..];
+    }
+
+    Task AnalyzeAllAsync()
+    {
+        if (!Preflight(out var run)) return Task.CompletedTask;
+        return RunAnalysisAsync("Phân tích tất cả node + tổng kết", async (engine, trace, ct) =>
+            await engine.AnalyzeAllAsync(run, trace, (done, total) => _ui.BeginInvoke(() =>
+            {
+                ProgressValue = total == 0 ? 0 : (double)done / total;
+                ProgressText = $"{done}/{total}";
+            }), ct));
+    }
+
+    Task AnalyzeSelectedAsync()
+    {
+        if (SelectedRow == null || !Preflight(out var run)) return Task.CompletedTask;
+        var row = SelectedRow;
+        return RunAnalysisAsync("Phân tích " + row.Title, async (engine, trace, ct) =>
+        {
+            if (row.IsWorkflow) await engine.AnalyzeWorkflowAsync(run, trace, ct);
+            else
+            {
+                var node = Workflow.Find(row.Key) ?? throw new InvalidOperationException("Không tìm thấy node " + row.Key);
+                await engine.AnalyzeNodeAsync(run, node, trace, ct);
+            }
+        });
+    }
+
+    async Task RunAnalysisAsync(string title, Func<AnalysisEngine, Action<string>, CancellationToken, Task> work)
+    {
+        IsBusy = true;
+        _cts = new CancellationTokenSource();
+        ProgressValue = 0;
+        ProgressText = "";
+        StatusText = title + " …";
+        AppendTrace("▶ " + title);
+        var engine = new AnalysisEngine(_logs, Workflow, Results, Settings.Clone());
+        Action<string> trace = s => _ui.BeginInvoke(() => AppendTrace(s));
+        try
+        {
+            var ct = _cts.Token;
+            await Task.Run(() => work(engine, trace, ct), ct);
+            StatusText = title + ": hoàn tất.";
+            AppendTrace("■ Hoàn tất");
+            ProgressValue = 1;
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText = "Đã dừng.";
+            AppendTrace("■ Đã dừng theo yêu cầu");
+        }
+        catch (Exception ex)
+        {
+            StatusText = "Lỗi: " + ex.Message;
+            AppendTrace("❌ " + ex.Message);
+            MessageBox.Show(ex.Message, "Phân tích thất bại", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            IsBusy = false;
+            _cts?.Dispose();
+            _cts = null;
+            RebuildRows();
+            SaveProjectNow();
+        }
+    }
+
+    void DeleteResults()
+    {
+        if (SelectedRun == null) return;
+        if (MessageBox.Show($"Xoá toàn bộ kết quả phân tích đã lưu của run '{SelectedRun.RunId}'?", "Xoá kết quả",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        Results.RemoveRun(SelectedRun.RunId);
+    }
+
+    void ExportReport()
+    {
+        if (SelectedRun == null) return;
+        var dlg = new SaveFileDialog
+        {
+            Title = "Xuất báo cáo",
+            Filter = "Markdown (*.md)|*.md",
+            FileName = $"bao-cao-{SelectedRun.RunId}.md"
+        };
+        if (dlg.ShowDialog() != true) return;
+        var sb = new StringBuilder();
+        sb.AppendLine($"# Báo cáo kiểm định workflow — run `{SelectedRun.RunId}`");
+        sb.AppendLine($"_Workflow: {Workflow.Name}. File log: {_project.CsvPath}. Xuất lúc {DateTime.Now:yyyy-MM-dd HH:mm}_");
+        sb.AppendLine();
+        var list = Results.ForRun(SelectedRun.RunId)
+            .OrderBy(r => r.IsWorkflowLevel ? 0 : 1)
+            .ThenBy(r => Workflow.Nodes.ToList().FindIndex(n => LogStore.KeyEquals(n.Key, r.NodeKey)))
+            .ToList();
+        if (list.Count == 0) sb.AppendLine("(Chưa có kết quả phân tích.)");
+        foreach (var r in list)
+        {
+            sb.AppendLine("---");
+            sb.AppendLine("```");
+            sb.AppendLine(ResultFormatter.ToText(r).TrimEnd());
+            sb.AppendLine("```");
+        }
+        File.WriteAllText(dlg.FileName, sb.ToString(), new UTF8Encoding(true));
+        StatusText = "Đã xuất báo cáo: " + dlg.FileName;
+    }
+
+    // ================================================================ Tab 4: chat
+
+    public ICommand SendChatCommand { get; }
+    public ICommand ClearChatCommand { get; }
+    public ICommand OpenCitationCommand { get; }
+    public ICommand SuggestCommand { get; }
+
+    public ObservableCollection<ChatItemVm> ChatItems { get; } = new();
+
+    string _chatInput = "";
+    public string ChatInput { get => _chatInput; set => Set(ref _chatInput, value); }
+
+    bool _chatBusy;
+    public bool IsChatBusy
+    {
+        get => _chatBusy;
+        private set { if (Set(ref _chatBusy, value)) CommandManager.InvalidateRequerySuggested(); }
+    }
+
+    string _chatStatus = "";
+    public string ChatStatus { get => _chatStatus; set => Set(ref _chatStatus, value); }
+
+    ChatEngine NewChatEngine() => new(_logs, Workflow, Results, Settings.Clone());
+
+    void RebuildChat()
+    {
+        ChatItems.Clear();
+        var eng = NewChatEngine();
+        foreach (var r in _project.Chat)
+            ChatItems.Add(ToVm(r, eng.ExtractCitations(r.Content, SelectedRun?.RunId)));
+    }
+
+    static ChatItemVm ToVm(ChatRecord r, List<Citation> cites) => new()
+    {
+        IsUser = r.Role == "user",
+        Text = r.Content,
+        Time = r.TimeUtc.ToLocalTime(),
+        Citations = r.Role == "user" ? new List<Citation>() : cites,
+        TraceText = string.Join("\n", r.ToolTrace)
+    };
+
+    async Task SendChatAsync()
+    {
+        var q = ChatInput.Trim();
+        if (q.Length == 0 || !LlmReady()) return;
+        if (Results.Snapshot().Count == 0 && _logs.AllEvents.Count == 0)
+        {
+            MessageBox.Show("Chưa có log hay kết quả phân tích nào để hỏi. Hãy nạp CSV và chạy phân tích trước.", "Chưa có dữ liệu", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var history = _project.Chat.ToList();
+        var userRec = new ChatRecord { Role = "user", Content = q };
+        _project.Chat.Add(userRec);
+        ChatItems.Add(ToVm(userRec, new List<Citation>()));
+        ChatInput = "";
+        IsChatBusy = true;
+        ChatStatus = "Agent đang tra cứu…";
+        var engine = NewChatEngine();
+        var runId = SelectedRun?.RunId;
+        _cts = new CancellationTokenSource();
+        try
+        {
+            var ct = _cts.Token;
+            var ans = await Task.Run(() => engine.AskAsync(q, history, runId,
+                s => _ui.BeginInvoke(() => ChatStatus = s), ct), ct);
+            var rec = new ChatRecord { Role = "assistant", Content = ans.Text, ToolTrace = ans.ToolTrace };
+            _project.Chat.Add(rec);
+            ChatItems.Add(ToVm(rec, ans.Citations));
+        }
+        catch (OperationCanceledException)
+        {
+            ChatItems.Add(new ChatItemVm { IsUser = false, Text = "(đã dừng)", Time = DateTime.Now });
+        }
+        catch (Exception ex)
+        {
+            // Không lưu lỗi vào lịch sử gửi cho LLM; chỉ hiển thị.
+            ChatItems.Add(new ChatItemVm { IsUser = false, Text = "❌ " + ex.Message, Time = DateTime.Now });
+        }
+        finally
+        {
+            IsChatBusy = false;
+            ChatStatus = "";
+            _cts?.Dispose();
+            _cts = null;
+            MarkDirty();
+        }
+    }
+
+    void ClearChat()
+    {
+        if (_project.Chat.Count == 0) return;
+        if (MessageBox.Show("Xoá toàn bộ lịch sử chat?", "Xoá chat", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        _project.Chat.Clear();
+        ChatItems.Clear();
+        MarkDirty();
+    }
+
+    void OpenCitation(Citation c)
+    {
+        if (!c.Valid)
+        {
+            MessageBox.Show("Trích dẫn này KHÔNG tồn tại trong log/kết quả đã lưu — có thể agent đã bịa.\n\n" + c.Label,
+                "Trích dẫn không hợp lệ", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (c.Kind == CitationKind.Event && c.Event != null)
+        {
+            new EventDetailWindow(c.Event) { Owner = Application.Current.MainWindow }.Show();
+        }
+        else if (c.Result != null)
+        {
+            var run = Runs.FirstOrDefault(r => r.RunId == c.Result.RunId);
+            if (run != null) SelectedRun = run;
+            SelectedTabIndex = 2;
+            RebuildRows();
+            SelectedRow = Rows.FirstOrDefault(r => LogStore.KeyEquals(r.Key, c.Result.NodeKey));
+        }
+    }
+
+    // ================================================================ Tab 5: LLM
+
+    public ICommand TestConnectionCommand { get; }
+
+    string _testResult = "";
+    public string TestResult { get => _testResult; set => Set(ref _testResult, value); }
+
+    public string ResolvedUrl
+    {
+        get
+        {
+            try { return LlmClient.BuildUrl(Settings); }
+            catch (Exception ex) { return ex.Message; }
+        }
+    }
+
+    public void RefreshResolvedUrl() => Raise(nameof(ResolvedUrl));
+
+    async Task TestConnectionAsync()
+    {
+        TestResult = "Đang gọi thử…";
+        try
+        {
+            using var client = new LlmClient(Settings.Clone());
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Max(10, Settings.TimeoutSeconds)));
+            TestResult = "✔ Kết nối được\n" + await client.PingAsync(cts.Token);
+        }
+        catch (Exception ex) { TestResult = "✘ " + ex.Message; }
+    }
+}
