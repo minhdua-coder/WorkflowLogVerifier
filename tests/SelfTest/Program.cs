@@ -198,6 +198,17 @@ await engine.AnalyzeRunAsync("run-001", true, _ => { }, (_, _) => { }, Cancellat
 Check(erepo.Count("run-001") == 20 && fake.EventCalls == before + 20, "Run-001 phân tích độc lập: 20 event, ngữ cảnh riêng theo run");
 Check(erepo.GetContext("run-001")!.RunState.Contains("run_state after") && !erepo.GetContext("run-001")!.RunState.Contains("37"), "Ngữ cảnh của run-001 không lẫn với run-002");
 
+// ---------- 4g2. Clone cấu hình không mang theo handler của bản gốc (lỗi "calling thread cannot access this object") ----------
+{
+    var orig = new LlmSettings { Endpoint = "https://e", Model = "m", ApiKey = "k", MaxToolSteps = 30, MaxOutputTokens = 5, Temperature = 0.2, OutputLanguage = "EN", Auth = AuthMode.Bearer, TimeoutSeconds = 9, ApiVersion = "v" };
+    var fired = 0;
+    orig.PropertyChanged += (_, _) => fired++;
+    var cl = orig.Clone();
+    cl.MaxToolSteps = 6;
+    Check(fired == 0 && orig.MaxToolSteps == 30, "Đổi giá trị trên bản sao không kích hoạt handler của bản gốc (handler giao diện chạy sai luồng)");
+    Check(cl.Endpoint == "https://e" && cl.Model == "m" && cl.ApiKey == "k" && cl.MaxOutputTokens == 5 && cl.Temperature == 0.2 && cl.OutputLanguage == "EN" && cl.Auth == AuthMode.Bearer && cl.TimeoutSeconds == 9 && cl.ApiVersion == "v", "Bản sao giữ đủ mọi thiết lập");
+}
+
 // ---------- 4h. Chọn node để phân tích (node bỏ chọn bị bỏ qua + LLM biết phạm vi) ----------
 {
     var fake2 = new FakeLlm();

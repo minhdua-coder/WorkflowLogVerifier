@@ -35,5 +35,13 @@ public sealed class LlmSettings : ObservableObject
     public double? Temperature { get => _temperature; set => Set(ref _temperature, value); }
     public string OutputLanguage { get => _language; set => Set(ref _language, value); }
 
-    public LlmSettings Clone() => (LlmSettings)MemberwiseClone();
+    /// <summary>
+    /// Bản sao độc lập, KHÔNG mang theo các handler PropertyChanged của bản gốc (MemberwiseClone sẽ sao chép cả handler,
+    /// khiến việc đổi giá trị trên luồng nền gọi ngược vào giao diện và gây lỗi "calling thread cannot access this object").
+    /// </summary>
+    public LlmSettings Clone() => new()
+    {
+        _endpoint = _endpoint, _model = _model, _apiKey = _apiKey, _apiVersion = _apiVersion, _language = _language,
+        _auth = _auth, _timeout = _timeout, _maxSteps = _maxSteps, _maxOutputTokens = _maxOutputTokens, _temperature = _temperature
+    };
 }
