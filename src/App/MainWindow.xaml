@@ -254,22 +254,23 @@
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 
-                    <!-- danh sách node -->
-                    <DockPanel>
+                    <!-- danh sách node (cột trái cuộn được khi cửa sổ thấp; danh sách node luôn có chiều cao tối thiểu) -->
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <DockPanel Margin="0,0,4,0">
                         <StackPanel DockPanel.Dock="Top">
                             <Button Content="▶ Phân tích / tiếp tục (duyệt từng dòng log)" Command="{Binding AnalyzeRunCommand}"
                                     FontWeight="SemiBold" Margin="0,0,0,6" HorizontalContentAlignment="Left"
                                     ToolTip="Duyệt các dòng log theo thứ tự thời gian; các dòng LIỀN NHAU cùng node được gộp vào một lượt LLM, kèm ngữ cảnh tích luỹ. Nếu đã chạy dở sẽ chạy tiếp từ lô chưa phân tích."/>
-                            <DockPanel Margin="0,0,0,6" ToolTip="Số dòng log liền nhau (theo thời gian, KHÔNG lọc) cùng node_key được phân tích trong một lượt LLM. Node lặp lại xen kẽ với node khác sẽ thành các lô riêng. Đặt 1 để phân tích từng dòng một.">
-                                <TextBlock DockPanel.Dock="Left" Text="Gộp tối đa" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                <TextBlock DockPanel.Dock="Right" Text="dòng / lượt" VerticalAlignment="Center" Margin="6,0,0,0"/>
-                                <TextBox Text="{Binding BatchSize, UpdateSourceTrigger=LostFocus}" Width="48" HorizontalContentAlignment="Center" HorizontalAlignment="Left"
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6" ToolTip="{Binding BatchHint}">
+                                <TextBlock Text="Gộp tối đa" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBox Text="{Binding BatchSize, UpdateSourceTrigger=LostFocus}" Width="48" HorizontalContentAlignment="Center"
                                          IsEnabled="{Binding IsIdle}"/>
-                            </DockPanel>
-                            <TextBlock Text="{Binding BatchHint}" Style="{StaticResource Hint}" Margin="0,-2,0,6"/>
+                                <TextBlock Text="dòng / lượt LLM" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                            </StackPanel>
                             <Button Content="↻ Làm lại từ đầu (xoá kết quả cũ)" Command="{Binding RestartRunCommand}"
                                     Margin="0,0,0,6" HorizontalContentAlignment="Left"/>
-                            <Button Content="Tổng hợp lại node + tổng kết (không duyệt lại log)" Command="{Binding FinalizeCommand}"
+                            <Button Content="Tổng hợp lại node + tổng kết"
+                                    ToolTip="Gộp lại kết quả theo node và tổng kết workflow, không duyệt lại log" Command="{Binding FinalizeCommand}"
                                     Margin="0,0,0,6" HorizontalContentAlignment="Left"/>
                             <DockPanel Margin="0,0,0,2">
                                 <Button DockPanel.Dock="Right" Content="Dừng" Command="{Binding CancelCommand}" Margin="6,0,0,0"/>
@@ -288,7 +289,7 @@
                             <Button Content="Xuất báo cáo (.md)" Command="{Binding ExportReportCommand}" Margin="0,0,6,6"/>
                             <Button Content="Xoá kết quả run này" Command="{Binding DeleteResultsCommand}" Margin="0,0,6,6"/>
                         </WrapPanel>
-                        <ListBox ItemsSource="{Binding Rows}" SelectedItem="{Binding SelectedRow}"
+                        <ListBox ItemsSource="{Binding Rows}" SelectedItem="{Binding SelectedRow}" MinHeight="230" MaxHeight="520"
                                  BorderBrush="{StaticResource Line}" HorizontalContentAlignment="Stretch"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                             <ListBox.ItemTemplate>
@@ -328,6 +329,7 @@
                             </ListBox.ItemTemplate>
                         </ListBox>
                     </DockPanel>
+                    </ScrollViewer>
 
                     <!-- bên phải: từng dòng log / kết luận node / ngữ cảnh -->
                     <TabControl Grid.Column="2" SelectedIndex="{Binding AnalysisSubTab}" Padding="0">

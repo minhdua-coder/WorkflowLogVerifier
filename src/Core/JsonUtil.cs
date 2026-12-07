@@ -28,6 +28,36 @@ public static class JsonUtil
     };
 
     /// <summary>
+    /// Parse JSON nhưng CHỊU ĐƯỢC khoá trùng trong cùng một object (JsonNode.Parse ném ArgumentException "An item with the same key
+    /// has already been added"). Khoá trùng: lấy giá trị xuất hiện SAU CÙNG. Lỗi cú pháp vẫn ném JsonException.
+    /// </summary>
+    public static JsonNode? ParseLenient(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return FromElement(doc.RootElement);
+    }
+
+    static JsonNode? FromElement(JsonElement e)
+    {
+        switch (e.ValueKind)
+        {
+            case JsonValueKind.Object:
+                var o = new JsonObject();
+                foreach (var p in e.EnumerateObject()) o[p.Name] = FromElement(p.Value);   // indexer: ghi đè, không ném khi trùng
+                return o;
+            case JsonValueKind.Array:
+                var a = new JsonArray();
+                foreach (var x in e.EnumerateArray()) a.Add(FromElement(x));
+                return a;
+            case JsonValueKind.Null:
+            case JsonValueKind.Undefined:
+                return null;
+            default:
+                return JsonValue.Create(e.Clone());
+        }
+    }
+
+    /// <summary>
     /// Rút gọn JSON (bỏ khoảng trắng) và "giải mã sâu": chuỗi chứa JSON lồng nhau được mở ra thành đối tượng,
     /// chuỗi chứa \uXXXX (vd " = ") được đổi thành ký tự thật. Không phải JSON hợp lệ thì giải \uXXXX rồi trả về (đã trim).
     /// </summary>
@@ -49,7 +79,7 @@ public static class JsonUtil
                 using var doc = JsonDocument.Parse(raw);
                 return JsonSerializer.Serialize(doc.RootElement, opt);
             }
-            var node = Unwrap(JsonNode.Parse(raw), 0);
+            var node = Unwrap(ParseLenient(raw), 0);
             return node is null ? "null" : node.ToJsonString(opt);
         }
         catch
@@ -112,7 +142,7 @@ public static class JsonUtil
 
     static JsonNode? TryParse(string t)
     {
-        try { return JsonNode.Parse(t); } catch { return null; }
+        try { return ParseLenient(t); } catch { return null; }
     }
 
     public static string Truncate(string s, int max, string? hint = null)

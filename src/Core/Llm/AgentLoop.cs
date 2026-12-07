@@ -185,7 +185,7 @@ public sealed class AgentLoop
     static JsonObject? ParseArgs(string json)
     {
         if (string.IsNullOrWhiteSpace(json)) return new JsonObject();
-        try { return JsonNode.Parse(json) as JsonObject; }
+        try { return JsonUtil.ParseLenient(json) as JsonObject; }   // khoá trùng (vd "facts" hai lần): lấy giá trị cuối thay vì coi là JSON lỗi
         catch { return null; }
     }
 

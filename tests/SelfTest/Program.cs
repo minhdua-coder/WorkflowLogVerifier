@@ -367,6 +367,45 @@ Check(erepo.GetContext("run-001")!.RunState.Contains("run_state after") && !erep
     Check(repo3.Get("run-002", "receive_order")!.Verdict == Verdict.Skipped && tr3.Any(t => t.Contains("Đã xoá") && t.Contains("bỏ chọn")), "Kết luận node chuyển sang 'Bỏ qua' và có ghi nhật ký");
 }
 
+// ---------- 4j. JSON có khoá trùng (vd "facts" hai lần) không làm sập phân tích ----------
+{
+    var dup = JsonUtil.ParseLenient("{\"facts\":[\"a\"],\"x\":{\"k\":1,\"k\":2},\"facts\":[\"b\",\"c\"],\"n\":null,\"arr\":[{\"facts\":1,\"facts\":2}]}")!.AsObject();
+    Check(dup["facts"]!.AsArray().Count == 2 && dup["facts"]![0]!.ToString() == "b" && dup["x"]!["k"]!.GetValue<int>() == 2 && dup["arr"]![0]!["facts"]!.GetValue<int>() == 2,
+          "ParseLenient: khoá trùng lấy giá trị SAU CÙNG (cả trong object lồng và mảng)");
+    var thrown = false;
+    try { _ = JsonNode.Parse("{\"facts\":1,\"facts\":2}")!.AsObject()["facts"]; } catch (ArgumentException ex) when (ex.Message.Contains("Key: facts")) { thrown = true; }
+    Check(thrown, "Tái hiện lỗi gốc: JsonNode.Parse thường ném 'An item with the same key has already been added. Key: facts' khi truy cập thuộc tính");
+    Check(JsonUtil.CompactJson("{\"facts\":1,\"facts\":2}") == "{\"facts\":2}", "Payload log có khoá trùng vẫn rút gọn/giải mã được");
+
+    // a) tham số tool là CHUỖI JSON có khoá trùng → vẫn nhận được (trước đây bị coi là JSON lỗi)
+    const string argsDup = "{\"verdict\":\"pass\",\"summary\":\"ok\",\"facts\":[\"một\"],\"facts\":[\"hai\"],\"checks\":[],\"issues\":[],\"evidence\":[]}";
+    string Resp(JsonNode arguments) => new JsonObject
+    {
+        ["choices"] = new JsonArray(new JsonObject
+        {
+            ["finish_reason"] = "tool_calls",
+            ["message"] = new JsonObject
+            {
+                ["role"] = "assistant", ["content"] = null,
+                ["tool_calls"] = new JsonArray(new JsonObject { ["id"] = "c1", ["type"] = "function", ["function"] = new JsonObject { ["name"] = "submit_event_analysis", ["arguments"] = arguments } })
+            }
+        }),
+        ["usage"] = new JsonObject { ["total_tokens"] = 5 }
+    }.ToJsonString();
+    using (var cl1 = new LlmClient(settings, new StaticHandler(Resp(argsDup))))
+    {
+        var run = await new AgentLoop(cl1, settings).RunAsync("sys", "user", new List<AgentTool>(), "submit_event_analysis", null, CancellationToken.None);
+        Check(run.TerminalArgs != null && run.TerminalArgs.StrList("facts").SequenceEqual(new[] { "hai" }), "Tham số tool dạng chuỗi có khoá 'facts' trùng → vẫn đọc được (lấy giá trị cuối)");
+    }
+    // b) phản hồi HTTP mà 'arguments' là OBJECT có khoá trùng → trước đây ném ArgumentException ra hộp thoại "Phân tích thất bại"
+    var rawResp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"submit_event_analysis\",\"arguments\":{\"verdict\":\"pass\",\"summary\":\"ok\",\"facts\":[\"một\"],\"facts\":[\"hai\"]}}}]}}],\"usage\":{\"total_tokens\":5}}";
+    using (var cl2 = new LlmClient(settings, new StaticHandler(rawResp)))
+    {
+        var r = await cl2.CompleteAsync(new List<JsonObject> { new() { ["role"] = "user", ["content"] = "x" } }, null, null, CancellationToken.None);
+        Check(r.ToolCalls.Count == 1 && r.ToolCalls[0].Arguments.Contains("hai") && !r.ToolCalls[0].Arguments.Contains("một"), "Phản hồi có 'arguments' là object trùng khoá 'facts' → không ném lỗi, lấy giá trị cuối");
+    }
+}
+
 // ---------- 5. Lưu / nạp project ----------
 var pf = Path.Combine(Path.GetTempPath(), "wfv_selftest.wfv.json");
 project.CsvPath = "x.csv";
@@ -433,6 +472,15 @@ sealed class FlakyHandler : HttpMessageHandler
             Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":3}}")
         });
     }
+}
+
+/// <summary>Trả về đúng một chuỗi JSON cố định cho mọi request.</summary>
+sealed class StaticHandler : HttpMessageHandler
+{
+    readonly string _json;
+    public StaticHandler(string json) => _json = json;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_json, Encoding.UTF8, "application/json") });
 }
 
 /// <summary>LLM giả: hành xử như agent đơn giản; ghi lại prompt từng event để kiểm tra ngữ cảnh; cố ý trích dẫn sai để kiểm tra bộ kiểm chứng.</summary>

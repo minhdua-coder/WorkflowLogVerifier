@@ -205,7 +205,7 @@ public sealed class LlmClient : IDisposable
     {
         try
         {
-            var n = JsonNode.Parse(text);
+            var n = JsonUtil.ParseLenient(text);
             var msg = n?["error"]?["message"]?.ToString() ?? n?["message"]?.ToString();
             if (!string.IsNullOrWhiteSpace(msg)) return msg!;
         }
@@ -216,8 +216,9 @@ public sealed class LlmClient : IDisposable
     static LlmResponse Parse(string text)
     {
         JsonNode? root;
-        try { root = JsonNode.Parse(text); }
-        catch (JsonException) { throw new LlmException("Phản hồi không phải JSON: " + JsonUtil.Truncate(text, 500)); }
+        try { root = JsonUtil.ParseLenient(text); }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
+        { throw new LlmException("Phản hồi không phải JSON: " + JsonUtil.Truncate(text, 500)); }
 
         var choice = root?["choices"]?[0];
         if (choice == null) throw new LlmException("Phản hồi không có 'choices': " + JsonUtil.Truncate(text, 500));
