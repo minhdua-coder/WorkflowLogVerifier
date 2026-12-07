@@ -259,7 +259,14 @@
                         <StackPanel DockPanel.Dock="Top">
                             <Button Content="▶ Phân tích / tiếp tục (duyệt từng dòng log)" Command="{Binding AnalyzeRunCommand}"
                                     FontWeight="SemiBold" Margin="0,0,0,6" HorizontalContentAlignment="Left"
-                                    ToolTip="Duyệt các dòng log theo thứ tự thời gian, mỗi dòng một lượt LLM, kèm ngữ cảnh tích luỹ. Nếu đã chạy dở sẽ chạy tiếp từ dòng chưa phân tích."/>
+                                    ToolTip="Duyệt các dòng log theo thứ tự thời gian; các dòng LIỀN NHAU cùng node được gộp vào một lượt LLM, kèm ngữ cảnh tích luỹ. Nếu đã chạy dở sẽ chạy tiếp từ lô chưa phân tích."/>
+                            <DockPanel Margin="0,0,0,6" ToolTip="Số dòng log liền nhau (theo thời gian, KHÔNG lọc) cùng node_key được phân tích trong một lượt LLM. Node lặp lại xen kẽ với node khác sẽ thành các lô riêng. Đặt 1 để phân tích từng dòng một.">
+                                <TextBlock DockPanel.Dock="Left" Text="Gộp tối đa" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock DockPanel.Dock="Right" Text="dòng / lượt" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                                <TextBox Text="{Binding BatchSize, UpdateSourceTrigger=LostFocus}" Width="48" HorizontalContentAlignment="Center" HorizontalAlignment="Left"
+                                         IsEnabled="{Binding IsIdle}"/>
+                            </DockPanel>
+                            <TextBlock Text="{Binding BatchHint}" Style="{StaticResource Hint}" Margin="0,-2,0,6"/>
                             <Button Content="↻ Làm lại từ đầu (xoá kết quả cũ)" Command="{Binding RestartRunCommand}"
                                     Margin="0,0,0,6" HorizontalContentAlignment="Left"/>
                             <Button Content="Tổng hợp lại node + tổng kết (không duyệt lại log)" Command="{Binding FinalizeCommand}"
@@ -364,7 +371,8 @@
                                             </DataGridTemplateColumn.CellTemplate>
                                         </DataGridTemplateColumn>
                                         <DataGridTextColumn Header="Lỗi" Binding="{Binding IssueMark}" Width="42"/>
-                                        <DataGridTextColumn Header="Tóm tắt (digest) — được đưa vào ngữ cảnh các lượt sau" Binding="{Binding Digest}" Width="*"/>
+                                        <DataGridTextColumn Header="Lô" Binding="{Binding BatchText}" Width="84"/>
+                                        <DataGridTextColumn Header="Nhận xét / tóm tắt — được đưa vào ngữ cảnh các lượt sau" Binding="{Binding Digest}" Width="*"/>
                                     </DataGrid.Columns>
                                 </DataGrid>
 
@@ -400,6 +408,14 @@
                                                                Visibility="{Binding CurrentAnalysis.UnverifiedEvidenceCount, Converter={StaticResource NullToVis}}">
                                                         <Run Text="⚠ "/><Run Text="{Binding CurrentAnalysis.UnverifiedEvidenceCount, Mode=OneWay}"/><Run Text=" trích dẫn không khớp log — đừng tin các nhận định dựa trên chúng."/>
                                                     </TextBlock>
+
+                                                    <TextBlock Text="{Binding CurrentAnalysis.BatchInfo}" Style="{StaticResource Hint}" Foreground="#1D4ED8" FontWeight="SemiBold"
+                                                               TextWrapping="Wrap" Margin="0,4,0,0"
+                                                               Visibility="{Binding CurrentAnalysis.BatchInfo, Converter={StaticResource NullToVis}}"/>
+                                                    <TextBlock Text="Nhận xét riêng event này" Style="{StaticResource FieldLabel}"
+                                                               Visibility="{Binding CurrentAnalysis.Note, Converter={StaticResource NullToVis}}"/>
+                                                    <TextBlock Text="{Binding CurrentAnalysis.Note}" TextWrapping="Wrap" FontWeight="SemiBold"
+                                                               Visibility="{Binding CurrentAnalysis.Note, Converter={StaticResource NullToVis}}"/>
 
                                                     <TextBlock Text="Phân tích event này" Style="{StaticResource Heading}"/>
                                                     <TextBox Text="{Binding CurrentAnalysis.Summary, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap"

@@ -59,7 +59,7 @@ public sealed class EventRowVm : ObservableObject
         {
             if (ReferenceEquals(_analysis, value)) return;
             _analysis = value;
-            Raise(nameof(Analysis)); Raise(nameof(Verdict)); Raise(nameof(StatusText)); Raise(nameof(Digest)); Raise(nameof(IssueMark));
+            Raise(nameof(Analysis)); Raise(nameof(Verdict)); Raise(nameof(StatusText)); Raise(nameof(Digest)); Raise(nameof(IssueMark)); Raise(nameof(BatchText));
         }
     }
 
@@ -70,7 +70,7 @@ public sealed class EventRowVm : ObservableObject
         set
         {
             if (!Set(ref _excluded, value)) return;
-            Raise(nameof(Verdict)); Raise(nameof(StatusText)); Raise(nameof(Digest)); Raise(nameof(IssueMark));
+            Raise(nameof(Verdict)); Raise(nameof(StatusText)); Raise(nameof(Digest)); Raise(nameof(IssueMark)); Raise(nameof(BatchText));
         }
     }
 
@@ -84,7 +84,12 @@ public sealed class EventRowVm : ObservableObject
             Core.Models.Verdict.Fail => "LỖI",
             _ => "CHƯA KẾT LUẬN"
         };
-    public string Digest => IsExcluded ? "(node bỏ chọn)" : Analysis == null ? "" : (string.IsNullOrWhiteSpace(Analysis.Digest) ? Analysis.Summary : Analysis.Digest);
+    /// <summary>Nhận xét riêng của event (nếu nằm trong lô nhiều event), không thì tóm tắt (digest) chung.</summary>
+    public string Digest => IsExcluded ? "(node bỏ chọn)" : Analysis == null ? ""
+        : !string.IsNullOrWhiteSpace(Analysis.Note) ? Analysis.Note
+        : string.IsNullOrWhiteSpace(Analysis.Digest) ? Analysis.Summary : Analysis.Digest;
+    /// <summary>Số thứ tự lô và số event trong lô, ví dụ "#2 · 4 dòng"; trống nếu event được phân tích riêng.</summary>
+    public string BatchText => !IsExcluded && Analysis is { InBatch: true } a ? $"#{a.BatchNo} · {a.BatchSize} dòng" : "";
     public string IssueMark => !IsExcluded && Analysis is { Issues.Count: > 0 } a ? $"⚠{a.Issues.Count}" : "";
 }
 
@@ -329,6 +334,7 @@ public sealed class MainViewModel : ObservableObject
         Raise(nameof(Workflow));
         Raise(nameof(Results));
         Raise(nameof(Analyses));
+        Raise(nameof(BatchSize)); Raise(nameof(BatchHint));
         Raise(nameof(WindowTitle));
         Raise(nameof(ProjectPath));
         RefreshAnalysisViews();
@@ -654,6 +660,25 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>Node bỏ chọn còn tồn tại trong định nghĩa workflow (bỏ tên node đã xoá/đổi).</summary>
     List<string> ExcludedNow() => _project.ExcludedNodes.Where(k => Workflow.Find(k) != null).ToList();
 
+    /// <summary>Số event liên tiếp cùng node tối đa gộp vào một lượt LLM (1 = từng dòng một). Lưu theo project.</summary>
+    public int BatchSize
+    {
+        get => Math.Clamp(_project.MaxBatchEvents, 1, AnalysisEngine.MaxBatchEventsLimit);
+        set
+        {
+            var v = Math.Clamp(value, 1, AnalysisEngine.MaxBatchEventsLimit);
+            if (_project.MaxBatchEvents == v) { Raise(nameof(BatchSize)); return; }
+            _project.MaxBatchEvents = v;
+            MarkDirty();
+            Raise(nameof(BatchSize));
+            Raise(nameof(BatchHint));
+        }
+    }
+
+    public string BatchHint => BatchSize <= 1
+        ? "Mỗi dòng log một lượt LLM (chậm, tốn nhất)."
+        : $"Gộp tối đa {BatchSize} dòng LIỀN NHAU cùng node vào một lượt LLM. Node lặp lại xen kẽ → lô riêng.";
+
     public string ScopeInfo
     {
         get
@@ -902,7 +927,7 @@ public sealed class MainViewModel : ObservableObject
         AppendTrace("▶ " + title);
         var excluded = ExcludedNow();
         AppendTrace(excluded.Count == 0 ? "ℹ Phạm vi: tất cả node." : $"ℹ Phạm vi: bỏ chọn {string.Join(", ", excluded)} — event của các node này bị bỏ qua.");
-        var engine = new AnalysisEngine(_logs, Workflow, Results, Analyses, Settings.Clone()) { ExcludedNodes = excluded };
+        var engine = new AnalysisEngine(_logs, Workflow, Results, Analyses, Settings.Clone()) { ExcludedNodes = excluded, MaxBatchEvents = BatchSize };
         Action<string> trace = s => _ui.BeginInvoke(() => AppendTrace(s));
         try
         {

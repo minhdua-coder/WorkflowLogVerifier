@@ -143,7 +143,9 @@ public static class EventAnalysisFormatter
         var sb = new StringBuilder();
         sb.AppendLine($"[event:{a.EventId}] #{a.Seq} node={a.NodeKey} type={a.EventType} time={a.Time}");
         sb.AppendLine($"run={a.RunId} | verdict={a.Verdict} | analyzed={a.AnalyzedAtUtc:u} | model={a.Model}");
-        sb.AppendLine($"Tóm tắt: {a.Summary}");
+        if (a.InBatch) sb.AppendLine($"Lô #{a.BatchNo}: {a.BatchSize} event liên tiếp cùng node được phân tích chung; các mục dưới (trừ nhận xét riêng) là kết luận chung của lô.");
+        if (!string.IsNullOrWhiteSpace(a.Note)) sb.AppendLine($"Nhận xét riêng event này: {a.Note}");
+        sb.AppendLine($"Tóm tắt{(a.InBatch ? " (cả lô)" : "")}: {a.Summary}");
         if (a.Checks.Count > 0)
         {
             sb.AppendLine("Các phép kiểm tra:");
@@ -174,9 +176,50 @@ public static class EventAnalysisFormatter
         return sb.ToString();
     }
 
+    /// <summary>Một dòng cho MỘT event (dùng nhận xét riêng nếu có, không thì digest/summary).</summary>
     public static string OneLine(EventAnalysis a)
-        => $"[event:{a.EventId}] #{a.Seq} {a.NodeKey}/{a.EventType} {a.Verdict}" +
-           (a.Issues.Count > 0 ? $" ⚠{a.Issues.Count}" : "") + $" — {JsonUtil.Truncate((string.IsNullOrWhiteSpace(a.Digest) ? a.Summary : a.Digest).Replace("\n", " "), 200)}";
+    {
+        var text = !string.IsNullOrWhiteSpace(a.Note) ? a.Note : string.IsNullOrWhiteSpace(a.Digest) ? a.Summary : a.Digest;
+        return $"[event:{a.EventId}] #{a.Seq} {a.NodeKey}/{a.EventType} {a.Verdict}" +
+               (a.Issues.Count > 0 ? $" ⚠{a.Issues.Count}" : "") + $" — {JsonUtil.Truncate(text.Replace("\n", " "), 200)}";
+    }
+
+    /// <summary>Mỗi lô chỉ lấy một đại diện (event đầu lô): phần chung của lô (issues, facts, digest…) không bị đếm lặp.</summary>
+    public static List<EventAnalysis> Reps(IEnumerable<EventAnalysis> list)
+    {
+        var seen = new HashSet<int>();
+        return list.Where(a => a.BatchNo <= 0 || seen.Add(a.BatchNo)).ToList();
+    }
+
+    /// <summary>Một dòng cho MỘT lô (nhiều event liên tiếp cùng node gộp lại); lô 1 event thì như <see cref="OneLine"/>.</summary>
+    public static string BatchLine(IReadOnlyList<EventAnalysis> group)
+    {
+        var f = group[0];
+        if (group.Count == 1) return OneLine(f);
+        var worst = group.Select(g => g.Verdict).OrderBy(VerdictRank).First();
+        var issues = f.Issues.Count;
+        var types = string.Join(",", group.Select(g => g.EventType).Distinct().Take(4));
+        return $"[event:{f.EventId}…{group[^1].EventId}] #{f.Seq}–#{group[^1].Seq} {f.NodeKey} ({group.Count} event: {types}) {worst}" +
+               (issues > 0 ? $" ⚠{issues}" : "") +
+               $" — {JsonUtil.Truncate((string.IsNullOrWhiteSpace(f.Digest) ? f.Summary : f.Digest).Replace("\n", " "), 200)}";
+    }
+
+    /// <summary>Nhóm các kết quả liên tiếp cùng lô thành từng dòng (cũ → mới).</summary>
+    public static List<string> BatchLines(IEnumerable<EventAnalysis> items)
+    {
+        var lines = new List<string>();
+        var cur = new List<EventAnalysis>();
+        void Flush() { if (cur.Count > 0) lines.Add(BatchLine(cur)); cur = new List<EventAnalysis>(); }
+        foreach (var a in items)
+        {
+            if (cur.Count > 0 && !(a.BatchNo > 0 && a.BatchNo == cur[0].BatchNo)) Flush();
+            cur.Add(a);
+        }
+        Flush();
+        return lines;
+    }
+
+    static int VerdictRank(Verdict v) => v switch { Verdict.Fail => 0, Verdict.Warning => 1, Verdict.Inconclusive => 2, _ => 3 };
 
     public static string ContextText(RunContext? c, IEnumerable<string>? onlyNodes = null)
     {

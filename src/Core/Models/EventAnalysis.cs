@@ -39,9 +39,20 @@ public sealed class EventAnalysis
     /// <summary>Dữ kiện quan trọng rút ra từ event cần mang theo cho các bước sau (mã đơn, tổng tiền, trạng thái...).</summary>
     public List<string> Facts { get; set; } = new();
 
+    /// <summary>Số thứ tự của lô (nhóm event liên tiếp cùng node được phân tích trong MỘT lượt LLM); 0 = không theo lô.</summary>
+    public int BatchNo { get; set; }
+    /// <summary>Số event trong lô. Với lô &gt;1: Summary/Checks/Issues/Evidence/RelatedNodes/Facts/Digest là kết luận CHUNG của lô, còn Verdict/Note là riêng từng event.</summary>
+    public int BatchSize { get; set; } = 1;
+    /// <summary>Nhận xét riêng của event này trong lô (rỗng nếu lô chỉ có 1 event).</summary>
+    public string Note { get; set; } = "";
+
     public DateTime AnalyzedAtUtc { get; set; } = DateTime.UtcNow;
     public string Model { get; set; } = "";
+    /// <summary>Token của lượt gọi LLM; với lô nhiều event chỉ ghi ở event đầu lô để cộng không bị trùng.</summary>
     public int TotalTokens { get; set; }
+
+    [JsonIgnore] public bool InBatch => BatchSize > 1;
+    [JsonIgnore] public string BatchInfo => InBatch ? $"Phân tích theo lô #{BatchNo}: {BatchSize} event liên tiếp cùng node trong một lượt — các mục bên dưới là kết luận CHUNG của lô; nhận xét riêng event ở mục trên." : "";
 
     [JsonIgnore] public string RelatedText => string.Join("; ", RelatedNodes.Select(r => r.Text));
     [JsonIgnore] public int UnverifiedEvidenceCount

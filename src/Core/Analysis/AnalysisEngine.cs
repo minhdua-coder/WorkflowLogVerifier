@@ -38,6 +38,17 @@ public sealed class AnalysisEngine
         _clientFactory = clientFactory ?? (() => new LlmClient(settings));
     }
 
+    public const int MaxBatchEventsLimit = 50;
+
+    /// <summary>
+    /// Số event liên tiếp CÙNG node tối đa được gộp vào một lượt LLM (1 = từng dòng một). Event liền nhau theo thời gian
+    /// và cùng node_key mới được gộp; node lặp lại xen kẽ node khác tạo ra các lô riêng.
+    /// </summary>
+    public int MaxBatchEvents { get; set; } = 10;
+
+    /// <summary>Tổng số ký tự payload tối đa trong một lô (mỗi event tính tối đa <see cref="PayloadBudget"/>); vượt thì cắt lô.</summary>
+    public int BatchPayloadBudget { get; set; } = 30000;
+
     IReadOnlyList<string> _excluded = Array.Empty<string>();
 
     /// <summary>
@@ -135,40 +146,47 @@ public sealed class AnalysisEngine
             trace($"ℹ Phạm vi: bỏ qua {skipped} event của node không chọn ({string.Join(", ", _excluded)}); phân tích {work.Count}/{all.Count} event.");
         if (start > 0) trace($"▶ Tiếp tục từ event thứ {start + 1}/{work.Count} (đã có {start} kết quả).");
         else trace($"▶ Duyệt {work.Count} event của run {runId} theo thời gian.");
+        trace(Math.Clamp(MaxBatchEvents, 1, MaxBatchEventsLimit) <= 1
+            ? "ℹ Từng event một lượt LLM."
+            : $"ℹ Gộp tối đa {Math.Clamp(MaxBatchEvents, 1, MaxBatchEventsLimit)} event LIÊN TIẾP cùng node vào một lượt LLM (node lặp lại xen kẽ → lô riêng).");
 
+        var batchNo = _events.ForRun(runId).Select(a => a.BatchNo).DefaultIfEmpty(0).Max();
         var failures = 0;
-        for (var w = start; w < work.Count; w++)
+        var w = start;
+        while (w < work.Count)
         {
             ct.ThrowIfCancellationRequested();
             progress(w, total);
-            var (ev, i) = work[w];
-            EventAnalysis a;
+            var idxs = NextBatch(work, w);   // các event LIÊN TIẾP (theo thời gian) cùng node → một lượt LLM
+            batchNo++;
+            List<EventAnalysis> list;
             try
             {
-                a = await AnalyzeEventAsync(runId, all, i, ctx, system, trace, ct);
+                list = await AnalyzeBatchAsync(runId, all, idxs, batchNo, ctx, system, trace, ct);
                 failures = 0;
             }
             catch (AgentException ex)
             {
-                // Agent không nộp được kết quả cho event này → lưu 'chưa kết luận' rồi đi tiếp. Lỗi LLM/mạng/xác thực thì dừng hẳn.
+                // Agent không nộp được kết quả cho lô này → lưu 'chưa kết luận' cho các event của lô rồi đi tiếp. Lỗi LLM/mạng/xác thực thì dừng hẳn.
                 trace($"   ⚠ {ex.Message}");
-                a = new EventAnalysis
+                list = idxs.Select(i => new EventAnalysis
                 {
-                    RunId = runId, EventId = ev.Id, Seq = i + 1, NodeKey = ev.NodeKey, EventType = ev.EventType, Time = ev.CreatedAtRaw,
-                    Verdict = Verdict.Inconclusive, Model = _settings.Model,
+                    RunId = runId, EventId = all[i].Id, Seq = i + 1, NodeKey = all[i].NodeKey, EventType = all[i].EventType, Time = all[i].CreatedAtRaw,
+                    Verdict = Verdict.Inconclusive, Model = _settings.Model, BatchNo = batchNo, BatchSize = idxs.Count,
                     Summary = "Phân tích không hoàn tất: " + ex.Message,
-                    Digest = "(không phân tích được event này)"
-                };
+                    Digest = idxs.Count > 1 ? "(không phân tích được lô event này)" : "(không phân tích được event này)"
+                }).ToList();
                 if (++failures >= MaxConsecutiveFailures)
                 {
-                    _events.Upsert(a);
-                    throw new AgentException($"Dừng: {failures} event liên tiếp không phân tích được. Lỗi gần nhất: {ex.Message}");
+                    foreach (var f in list) _events.Upsert(f);
+                    throw new AgentException($"Dừng: {failures} lượt liên tiếp không phân tích được. Lỗi gần nhất: {ex.Message}");
                 }
             }
-            _events.Upsert(a);
+            foreach (var a in list) _events.Upsert(a);
 
-            ctx.ProcessedCount = w + 1;
-            ctx.LastEventId = ev.Id;
+            w += idxs.Count;
+            ctx.ProcessedCount = w;
+            ctx.LastEventId = all[idxs[^1]].Id;
             ctx.UpdatedUtc = DateTime.UtcNow;
             _events.SetContext(ctx);
         }
@@ -192,10 +210,11 @@ public sealed class AnalysisEngine
     RunContext RebuildContext(string runId, int totalToAnalyze, int processed)
     {
         var ctx = new RunContext { RunId = runId, TotalEvents = totalToAnalyze, ProcessedCount = processed };
-        var list = _events.ForRun(runId); // các kết quả còn lại đều là phần liên tục đã phân tích, thuộc node được chọn
+        var all = _events.ForRun(runId); // các kết quả còn lại đều là phần liên tục đã phân tích, thuộc node được chọn
+        var list = EventAnalysisFormatter.Reps(all); // mỗi lô một đại diện
         if (list.Count > 0)
         {
-            ctx.LastEventId = list[^1].EventId;
+            ctx.LastEventId = all[^1].EventId;
             ctx.RunState = "(khôi phục từ kết quả đã lưu) " + string.Join(" | ", list.TakeLast(15).Select(a => $"#{a.Seq} {a.NodeKey}: {a.Digest}"));
             foreach (var g in list.GroupBy(a => a.NodeKey, StringComparer.OrdinalIgnoreCase))
                 ctx.NodeStates[g.Key] = string.Join(" | ", g.TakeLast(4).Select(a => a.Digest));
@@ -205,13 +224,38 @@ public sealed class AnalysisEngine
 
     // ------------------------------------------------------------------ một event
 
-    async Task<EventAnalysis> AnalyzeEventAsync(string runId, List<LogEvent> events, int index, RunContext ctx,
-                                                string system, Action<string> trace, CancellationToken ct)
+    /// <summary>
+    /// Chọn lô event cho lượt LLM kế tiếp, bắt đầu từ work[w]: các event LIỀN NHAU theo thời gian (không lọc, không nhảy cóc) cùng node_key.
+    /// Một node lặp lại xen kẽ với node khác sẽ tạo ra nhiều lô riêng. Lô bị cắt khi đủ <see cref="MaxBatchEvents"/> event
+    /// hoặc tổng payload vượt <see cref="BatchPayloadBudget"/> (luôn có ít nhất 1 event).
+    /// </summary>
+    List<int> NextBatch(List<(LogEvent ev, int idx)> work, int w)
     {
-        var ev = events[index];
-        trace($"━━ #{index + 1}/{events.Count}  id={ev.Id}  node={ev.NodeKey}  type={ev.EventType}");
+        var res = new List<int> { work[w].idx };
+        var max = Math.Clamp(MaxBatchEvents, 1, MaxBatchEventsLimit);
+        var size = Math.Min(work[w].ev.PayloadText.Length, PayloadBudget);
+        for (var k = w + 1; k < work.Count && res.Count < max; k++)
+        {
+            if (work[k].idx != work[k - 1].idx + 1 || !LogStore.KeyEquals(work[k].ev.NodeKey, work[w].ev.NodeKey)) break;
+            var len = Math.Min(work[k].ev.PayloadText.Length, PayloadBudget);
+            if (size + len > BatchPayloadBudget) break;
+            size += len;
+            res.Add(work[k].idx);
+        }
+        return res;
+    }
 
-        var user = BuildEventPrompt(runId, events, index, ctx);
+    static int VerdictRank(Verdict v) => v switch { Verdict.Fail => 0, Verdict.Warning => 1, Verdict.Inconclusive => 2, _ => 3 };
+
+    async Task<List<EventAnalysis>> AnalyzeBatchAsync(string runId, List<LogEvent> events, List<int> idxs, int batchNo, RunContext ctx,
+                                                      string system, Action<string> trace, CancellationToken ct)
+    {
+        var first = events[idxs[0]];
+        trace(idxs.Count == 1
+            ? $"━━ #{idxs[0] + 1}/{events.Count}  id={first.Id}  node={first.NodeKey}  type={first.EventType}"
+            : $"━━ lô #{batchNo}: event #{idxs[0] + 1}–#{idxs[^1] + 1}/{events.Count} ({idxs.Count} event liên tiếp)  node={first.NodeKey}");
+
+        var user = BuildBatchPrompt(runId, events, idxs, ctx);
         var s = _settings.Clone();
         s.MaxToolSteps = Math.Min(Math.Max(3, s.MaxToolSteps), MaxStepsPerEvent);
 
@@ -220,68 +264,96 @@ public sealed class AnalysisEngine
         var run = await loop.RunAsync(system, user, EventTools(runId), LogTools.SubmitEventAnalysis, trace, ct);
         var args = run.TerminalArgs!;
 
-        var a = ToAnalysis(args, ev, index + 1, runId);
-        a.TotalTokens = run.TotalTokens;
-
-        // cập nhật ngữ cảnh tích luỹ cho lượt sau
-        var rs = args.Str("run_state");
-        ctx.RunState = JsonUtil.Truncate(string.IsNullOrWhiteSpace(rs)
-            ? (ctx.RunState + " | " + a.Digest).Trim(' ', '|')
-            : rs, 2500);
-        var ns = args.Str("node_state");
-        if (!string.IsNullOrWhiteSpace(ns)) ctx.NodeStates[ev.NodeKey] = JsonUtil.Truncate(ns, 900);
-
-        var bad = a.UnverifiedEvidenceCount;
-        trace($"   → {a.Verdict}: {JsonUtil.Truncate(a.Digest.Replace("\n", " "), 160)}" + (bad > 0 ? $" — ⚠ {bad} trích dẫn không khớp log" : ""));
-        return a;
-    }
-
-    EventAnalysis ToAnalysis(System.Text.Json.Nodes.JsonObject args, LogEvent ev, int seq, string runId)
-    {
-        var nr = EvidenceVerifier.BuildResult(args, _logs, runId, ev.NodeKey, "", 1, _settings.Model);
-        var a = new EventAnalysis
-        {
-            RunId = runId,
-            EventId = ev.Id,
-            Seq = seq,
-            NodeKey = ev.NodeKey,
-            EventType = ev.EventType,
-            Time = ev.CreatedAtRaw,
-            Verdict = nr.Verdict,
-            Summary = nr.Summary,
-            Checks = nr.Checks,
-            Issues = nr.Issues,
-            Evidence = nr.Evidence,
-            Model = _settings.Model,
-            AnalyzedAtUtc = DateTime.UtcNow,
-            Digest = JsonUtil.Truncate((args.Str("digest") ?? nr.Summary).Replace("\n", " "), 220)
-        };
-        foreach (var f in args.StrList("facts").Take(5)) a.Facts.Add(JsonUtil.Truncate(f, 260));
-
+        // phần CHUNG của lô
+        var nr = EvidenceVerifier.BuildResult(args, _logs, runId, first.NodeKey, "", 1, _settings.Model);
+        var digest = JsonUtil.Truncate((args.Str("digest") ?? nr.Summary).Replace("\n", " "), 220);
+        var facts = args.StrList("facts").Take(5).Select(f => JsonUtil.Truncate(f, 260)).ToList();
+        var related = new List<RelatedNodeRef>();
         if (args["related_nodes"] is System.Text.Json.Nodes.JsonArray rel)
             foreach (var r in rel.OfType<System.Text.Json.Nodes.JsonObject>())
             {
                 var key = r.Str("node_key");
                 if (string.IsNullOrWhiteSpace(key)) continue;
                 var known = _wf.Find(key)?.Key ?? key;
-                if (LogStore.KeyEquals(known, ev.NodeKey) && string.IsNullOrWhiteSpace(r.Str("relation"))) continue;
-                a.RelatedNodes.Add(new RelatedNodeRef { NodeKey = known, Relation = r.Str("relation") ?? "", Note = r.Str("note") ?? "" });
+                if (LogStore.KeyEquals(known, first.NodeKey) && string.IsNullOrWhiteSpace(r.Str("relation"))) continue;
+                related.Add(new RelatedNodeRef { NodeKey = known, Relation = r.Str("relation") ?? "", Note = r.Str("note") ?? "" });
             }
-        return a;
+
+        // phần RIÊNG từng event: verdict + nhận xét
+        var per = new Dictionary<string, (Verdict v, string note)>();
+        if (args["events"] is System.Text.Json.Nodes.JsonArray arr)
+            foreach (var o in arr.OfType<System.Text.Json.Nodes.JsonObject>())
+            {
+                var id = o.Str("event_id")?.Trim();
+                if (string.IsNullOrEmpty(id)) continue;
+                var v = Enum.TryParse<Verdict>(o.Str("verdict"), true, out var pv) ? pv : nr.Verdict;
+                per[id] = (v, JsonUtil.Truncate((o.Str("note") ?? "").Replace("\n", " "), 200));
+            }
+
+        var list = new List<EventAnalysis>();
+        for (var k = 0; k < idxs.Count; k++)
+        {
+            var ev = events[idxs[k]];
+            var has = per.TryGetValue(ev.Id, out var p);
+            list.Add(new EventAnalysis
+            {
+                RunId = runId, EventId = ev.Id, Seq = idxs[k] + 1, NodeKey = ev.NodeKey, EventType = ev.EventType, Time = ev.CreatedAtRaw,
+                Verdict = has ? p.v : nr.Verdict,
+                Note = has && idxs.Count > 1 ? p.note : "",
+                BatchNo = batchNo, BatchSize = idxs.Count,
+                Summary = nr.Summary, Digest = digest, Checks = nr.Checks, Issues = nr.Issues, Evidence = nr.Evidence,
+                Facts = facts, RelatedNodes = related,
+                Model = _settings.Model, AnalyzedAtUtc = DateTime.UtcNow,
+                TotalTokens = k == 0 ? run.TotalTokens : 0
+            });
+        }
+        if (idxs.Count > 1 && per.Count < idxs.Count)
+            trace($"   ⚠ agent chỉ nhận xét riêng {per.Count}/{idxs.Count} event của lô; event còn lại dùng kết luận chung của lô.");
+
+        // kết luận chung của lô không được tốt hơn mọi event: nâng event được issue nhắc tới (hoặc event đầu) lên mức của lô
+        var worstEvent = list.Select(a => a.Verdict).OrderBy(VerdictRank).First();
+        if (VerdictRank(nr.Verdict) < VerdictRank(worstEvent))
+        {
+            var cited = nr.Issues.SelectMany(i => i.EvidenceIds).ToHashSet();
+            var targets = list.Where(a => cited.Contains(a.EventId)).ToList();
+            if (targets.Count == 0) targets.Add(list[0]);
+            foreach (var t in targets) t.Verdict = nr.Verdict;
+        }
+
+        // cập nhật ngữ cảnh tích luỹ cho lượt sau
+        var rs = args.Str("run_state");
+        ctx.RunState = JsonUtil.Truncate(string.IsNullOrWhiteSpace(rs)
+            ? (ctx.RunState + " | " + digest).Trim(' ', '|')
+            : rs, 2500);
+        var ns = args.Str("node_state");
+        if (!string.IsNullOrWhiteSpace(ns)) ctx.NodeStates[first.NodeKey] = JsonUtil.Truncate(ns, 900);
+
+        var bad = list[0].UnverifiedEvidenceCount;
+        var worst = list.Select(a => a.Verdict).OrderBy(VerdictRank).First();
+        trace($"   → {worst}: {JsonUtil.Truncate(digest, 160)}" + (bad > 0 ? $" — ⚠ {bad} trích dẫn không khớp log" : ""));
+        return list;
     }
 
     // ------------------------------------------------------------------ prompt cho một event
 
-    /// <summary>Dựng tin nhắn người dùng cho lượt phân tích event thứ <paramref name="index"/> (0-based).</summary>
+    /// <summary>Dựng tin nhắn người dùng cho lượt phân tích MỘT event (lô 1 event) thứ <paramref name="index"/> (0-based).</summary>
     public string BuildEventPrompt(string runId, List<LogEvent> events, int index, RunContext ctx)
+        => BuildBatchPrompt(runId, events, new List<int> { index }, ctx);
+
+    /// <summary>Dựng tin nhắn người dùng cho lượt phân tích một LÔ event liên tiếp cùng node (chỉ số 0-based trong run).</summary>
+    public string BuildBatchPrompt(string runId, List<LogEvent> events, IReadOnlyList<int> idxs, RunContext ctx)
     {
-        var ev = events[index];
-        var prior = _events.ForRun(runId).Where(a => a.Seq <= index).ToList(); // kết quả các event đã duyệt, theo thời gian
+        var index = idxs[0];
+        var ev = events[index];           // event đầu lô; cả lô cùng node
+        var m = idxs.Count;
+        var prior = _events.ForRun(runId).Where(a => a.Seq <= index).ToList(); // kết quả các event đã duyệt trước lô, theo thời gian
         var sb = new StringBuilder();
 
         // ---- vị trí
         sb.AppendLine("## Vị trí");
-        sb.AppendLine($"Event #{index + 1}/{events.Count} của run {runId} (theo thời gian, đếm cả event của node bỏ chọn). Đã phân tích {prior.Count} event trước đó.");
+        sb.AppendLine(m == 1
+            ? $"Event #{index + 1}/{events.Count} của run {runId} (theo thời gian, đếm cả event của node bỏ chọn). Đã phân tích {prior.Count} event trước đó."
+            : $"Lô {m} event LIÊN TIẾP #{index + 1}–#{idxs[^1] + 1}/{events.Count} của run {runId} (theo thời gian, đếm cả event của node bỏ chọn), cùng node {ev.NodeKey}. Đã phân tích {prior.Count} event trước đó.");
         if (_excluded.Count > 0)
             sb.AppendLine($"Phạm vi phân tích: người dùng KHÔNG chọn node [{string.Join(", ", _excluded)}] — event của chúng bị bỏ qua (không có kết quả phân tích). " +
                           "Đừng coi việc thiếu kết quả của các node đó là lỗi; chỉ phân tích event hiện tại thuộc node được chọn.");
@@ -289,22 +361,48 @@ public sealed class AnalysisEngine
             sb.AppendLine("Phạm vi phân tích: tất cả node của workflow đều được chọn.");
         sb.AppendLine();
 
-        // ---- event hiện tại
-        sb.AppendLine("## Event hiện tại cần phân tích");
-        sb.AppendLine($"[id={ev.Id}] time={ev.CreatedAtRaw} node={ev.NodeKey} type={ev.EventType}");
-        if (index > 0)
+        // ---- event hiện tại / lô hiện tại
+        void PrevLines()
         {
-            var p = events[index - 1];
-            sb.AppendLine($"Event liền trước trong run: [id={p.Id}] node={p.NodeKey} type={p.EventType}{Delta(p, ev)}" +
-                          (IsExcluded(p.NodeKey) ? " ⚠ node này BỎ CHỌN — event không được phân tích, chỉ để tham chiếu (đọc bằng get_event nếu cần)" : ""));
+            if (index > 0)
+            {
+                var p = events[index - 1];
+                sb.AppendLine($"Event liền trước trong run: [id={p.Id}] node={p.NodeKey} type={p.EventType}{Delta(p, ev)}" +
+                              (IsExcluded(p.NodeKey) ? " ⚠ node này BỎ CHỌN — event không được phân tích, chỉ để tham chiếu (đọc bằng get_event nếu cần)" : ""));
+            }
+            else sb.AppendLine("Đây là event ĐẦU TIÊN của run.");
+            var prevSame = events.Take(index).LastOrDefault(e => LogStore.KeyEquals(e.NodeKey, ev.NodeKey));
+            sb.AppendLine(prevSame == null
+                ? "Đây là event đầu tiên của node này trong run."
+                : $"Event trước của CÙNG node: [id={prevSame.Id}] type={prevSame.EventType}{Delta(prevSame, ev)}");
         }
-        else sb.AppendLine("Đây là event ĐẦU TIÊN của run.");
-        var prevSame = events.Take(index).LastOrDefault(e => LogStore.KeyEquals(e.NodeKey, ev.NodeKey));
-        sb.AppendLine(prevSame == null
-            ? "Đây là event đầu tiên của node này trong run."
-            : $"Event trước của CÙNG node: [id={prevSame.Id}] type={prevSame.EventType}{Delta(prevSame, ev)}");
-        sb.AppendLine("payload (đã giải mã JSON lồng/escape):");
-        sb.AppendLine(JsonUtil.Truncate(ev.PayloadText, PayloadBudget, $"dùng get_event id=\"{ev.Id}\" để đọc đầy đủ"));
+        void Payload(LogEvent e)
+        {
+            sb.AppendLine("payload (đã giải mã JSON lồng/escape):");
+            sb.AppendLine(JsonUtil.Truncate(e.PayloadText, PayloadBudget, $"dùng get_event id=\"{e.Id}\" để đọc đầy đủ"));
+        }
+
+        if (m == 1)
+        {
+            sb.AppendLine("## Event hiện tại cần phân tích");
+            sb.AppendLine($"[id={ev.Id}] time={ev.CreatedAtRaw} node={ev.NodeKey} type={ev.EventType}");
+            PrevLines();
+            Payload(ev);
+        }
+        else
+        {
+            sb.AppendLine($"## Lô {m} event liên tiếp của node {ev.NodeKey} cần phân tích (cũ → mới)");
+            sb.AppendLine("Phân tích cả lô như MỘT đoạn thực thi liên tục: các event nối tiếp nhau có hợp lý không (thứ tự, độ trễ, output event này → input event sau), rồi kết luận từng event trong mảng events.");
+            PrevLines();
+            for (var k = 0; k < m; k++)
+            {
+                var e = events[idxs[k]];
+                sb.AppendLine();
+                sb.AppendLine($"### Event {k + 1}/{m}");
+                sb.AppendLine($"[id={e.Id}] time={e.CreatedAtRaw} node={e.NodeKey} type={e.EventType}" + (k > 0 ? Delta(events[idxs[k - 1]], e) : ""));
+                Payload(e);
+            }
+        }
         sb.AppendLine();
 
         // ---- node chứa event
@@ -345,27 +443,30 @@ public sealed class AnalysisEngine
         foreach (var kv in ctx.NodeStates)
             sb.AppendLine($"- {(LogStore.KeyEquals(kv.Key, ev.NodeKey) ? "▶ " : "")}{kv.Key}: {kv.Value}");
 
-        var open = prior.SelectMany(a => a.Issues.Where(i => i.Severity != "info").Select(i => (a, i)))
-                        .OrderBy(x => SeverityRank(x.i.Severity)).ThenByDescending(x => x.a.Seq)
-                        .Take(MaxOpenIssues).ToList();
+        // phần chung của một lô (issues, facts, digest) chỉ tính một lần: dùng event đại diện của mỗi lô
+        var reps = EventAnalysisFormatter.Reps(prior);
+        var open = reps.SelectMany(a => a.Issues.Where(i => i.Severity != "info").Select(i => (a, i)))
+                       .OrderBy(x => SeverityRank(x.i.Severity)).ThenByDescending(x => x.a.Seq)
+                       .Take(MaxOpenIssues).ToList();
         sb.AppendLine();
         sb.AppendLine("### Vấn đề đã ghi nhận từ các event trước (kiểm tra xem event này có giải quyết/làm rõ/làm xấu thêm không)");
         if (open.Count == 0) sb.AppendLine("(chưa có)");
         foreach (var (a, i) in open)
-            sb.AppendLine($"- [event:{a.EventId}] #{a.Seq} {a.NodeKey} ({i.Severity}) {i.Description}");
+            sb.AppendLine($"- [event:{i.EvidenceIds.FirstOrDefault() ?? a.EventId}] #{a.Seq} {a.NodeKey} ({i.Severity}) {i.Description}");
 
+        var recent = EventAnalysisFormatter.BatchLines(prior).TakeLast(RecentWindow).ToList();
         sb.AppendLine();
-        sb.AppendLine($"### {Math.Min(RecentWindow, prior.Count)} event liền trước (cũ → mới)");
-        foreach (var a in prior.TakeLast(RecentWindow))
-            sb.AppendLine("- " + EventAnalysisFormatter.OneLine(a));
+        sb.AppendLine($"### {recent.Count} lượt phân tích liền trước (cũ → mới; mỗi dòng là một event hoặc một lô event liên tiếp)");
+        foreach (var line in recent) sb.AppendLine("- " + line);
 
-        var sameNode = prior.Where(a => LogStore.KeyEquals(a.NodeKey, ev.NodeKey)).TakeLast(SameNodeWindow).ToList();
+        var sameReps = EventAnalysisFormatter.Reps(prior.Where(a => LogStore.KeyEquals(a.NodeKey, ev.NodeKey))).TakeLast(SameNodeWindow).ToList();
         sb.AppendLine();
-        sb.AppendLine($"### Các event trước của CÙNG node {ev.NodeKey} ({sameNode.Count} gần nhất)");
-        if (sameNode.Count == 0) sb.AppendLine("(chưa có)");
-        foreach (var a in sameNode)
+        sb.AppendLine($"### Các lượt trước của CÙNG node {ev.NodeKey} ({sameReps.Count} gần nhất)");
+        if (sameReps.Count == 0) sb.AppendLine("(chưa có)");
+        foreach (var a in sameReps)
         {
-            sb.AppendLine("- " + EventAnalysisFormatter.OneLine(a));
+            var members = a.BatchNo > 0 ? prior.Where(x => x.BatchNo == a.BatchNo).ToList() : new List<EventAnalysis> { a };
+            sb.AppendLine("- " + EventAnalysisFormatter.BatchLine(members));
             foreach (var f in a.Facts) sb.AppendLine("    dữ kiện: " + f);
         }
 
@@ -380,7 +481,7 @@ public sealed class AnalysisEngine
             var stateText = IsExcluded(key) ? "(node BỎ CHỌN — không được phân tích, không có trạng thái)"
                           : string.IsNullOrWhiteSpace(st) ? "(chưa thấy event nào)" : st;
             sb.AppendLine($"- {key} ({why}): {stateText}");
-            foreach (var a in prior.Where(x => LogStore.KeyEquals(x.NodeKey, key)).TakeLast(3))
+            foreach (var a in EventAnalysisFormatter.Reps(prior.Where(x => LogStore.KeyEquals(x.NodeKey, key))).TakeLast(3))
                 foreach (var f in a.Facts.Take(3)) sb.AppendLine($"    dữ kiện [event:{a.EventId}]: {f}");
         }
         return sb.ToString();
@@ -489,10 +590,11 @@ public sealed class AnalysisEngine
         string? state = null;
         ctx?.NodeStates.TryGetValue(key, out state);
         sb.Append(string.IsNullOrWhiteSpace(state)
-            ? string.Join(" ", mine.TakeLast(5).Select(a => a.Digest))
+            ? string.Join(" ", EventAnalysisFormatter.Reps(mine).TakeLast(5).Select(a => a.Digest))
             : state);
         sb.AppendLine();
-        sb.Append($"[Tổng hợp từ {mine.Count}/{eventCount} event đã phân tích: {pass} đạt, {warn} cảnh báo, {fail} lỗi, {inc} chưa kết luận" +
+        var batches = EventAnalysisFormatter.Reps(mine);   // phần chung của lô (checks/issues/evidence/facts) chỉ tính một lần
+        sb.Append($"[Tổng hợp từ {mine.Count}/{eventCount} event đã phân tích ({batches.Count} lượt LLM): {pass} đạt, {warn} cảnh báo, {fail} lỗi, {inc} chưa kết luận" +
                   (mine.Count < eventCount ? "; còn event chưa phân tích" : "") + "]");
 
         var r = new NodeResult
@@ -509,7 +611,7 @@ public sealed class AnalysisEngine
         };
 
         // checks: gộp theo tên, lấy trạng thái xấu nhất
-        foreach (var g in mine.SelectMany(a => a.Checks).GroupBy(c => c.Name.Trim(), StringComparer.OrdinalIgnoreCase))
+        foreach (var g in batches.SelectMany(a => a.Checks).GroupBy(c => c.Name.Trim(), StringComparer.OrdinalIgnoreCase))
         {
             var worst = g.OrderBy(c => CheckRank(c.Status)).First();
             r.Checks.Add(new CheckItem
@@ -523,7 +625,7 @@ public sealed class AnalysisEngine
         r.Checks = r.Checks.OrderBy(c => CheckRank(c.Status)).Take(30).ToList();
 
         // issues: bỏ trùng theo mô tả
-        foreach (var g in mine.SelectMany(a => a.Issues).GroupBy(i => i.Description.Trim(), StringComparer.OrdinalIgnoreCase))
+        foreach (var g in batches.SelectMany(a => a.Issues).GroupBy(i => i.Description.Trim(), StringComparer.OrdinalIgnoreCase))
         {
             var first = g.OrderBy(i => SeverityRank(i.Severity)).First();
             r.Issues.Add(new IssueItem
@@ -537,7 +639,7 @@ public sealed class AnalysisEngine
 
         // evidence: ưu tiên những id được issue/check lỗi nhắc tới, mỗi event giữ bản đã được kiểm chứng
         var important = r.Issues.SelectMany(i => i.EvidenceIds).Concat(r.Checks.Where(c => c.Status != CheckStatus.Pass).SelectMany(c => c.EvidenceIds)).ToHashSet();
-        var ev = mine.SelectMany(a => a.Evidence)
+        var ev = batches.SelectMany(a => a.Evidence)
                      .GroupBy(e => e.EventId)
                      .Select(g => g.OrderBy(e => e.Status == EvidenceStatus.Verified ? 0 : 1).ThenBy(e => string.IsNullOrWhiteSpace(e.Quote) ? 1 : 0).First())
                      .OrderBy(e => important.Contains(e.EventId) ? 0 : 1)
@@ -624,15 +726,15 @@ public static class Prompts
                                      IReadOnlyCollection<string>? excluded = null, int skipped = 0)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"Bạn là agent QA kiểm định log thực thi của một workflow. Bạn đang DUYỆT TUẦN TỰ TỪNG DÒNG LOG của run \"{runId}\" ({totalEvents} event cần phân tích) theo thứ tự thời gian, mỗi lượt một event. Hãy viết bằng: {s.OutputLanguage}.");
+        sb.AppendLine($"Bạn là agent QA kiểm định log thực thi của một workflow. Bạn đang DUYỆT TUẦN TỰ TỪNG DÒNG LOG của run \"{runId}\" ({totalEvents} event cần phân tích) theo thứ tự thời gian. Mỗi lượt là MỘT LÔ gồm một hoặc nhiều event LIÊN TIẾP của cùng một node (các node lặp lại xen kẽ nhau tạo ra các lô riêng). Hãy viết bằng: {s.OutputLanguage}.");
         sb.AppendLine();
         sb.AppendLine("# Việc phải làm ở mỗi lượt");
-        sb.AppendLine("Tin nhắn người dùng cho bạn: event hiện tại, node chứa event và đặc tả của node, và NGỮ CẢNH TÍCH LUỸ (kết quả các bước trước). Hãy phân tích DUY NHẤT event hiện tại, trả lời lần lượt:");
+        sb.AppendLine("Tin nhắn người dùng cho bạn: lô event hiện tại (1 hoặc nhiều event), node chứa chúng và đặc tả của node, và NGỮ CẢNH TÍCH LUỸ (kết quả các bước trước). Hãy phân tích DUY NHẤT lô hiện tại (xem các event trong lô như một đoạn thực thi liên tục), trả lời lần lượt:");
         sb.AppendLine("1. Event thuộc node nào? Node đó làm gì, input/output/event_type kỳ vọng là gì? Event này có đúng vai trò đó không?");
         sb.AppendLine("2. Mô tả tổng thể workflow muốn đạt điều gì? Event này góp phần hay đi lệch mục tiêu?");
         sb.AppendLine("3. Kết quả các bước trước (tóm tắt run, trạng thái node, vấn đề đã ghi nhận, event liền trước) cho thấy gì? Event này có nhất quán không — dữ liệu nó dùng có đúng là output của bước trước, có giải quyết/làm rõ/làm xấu thêm vấn đề đã ghi nhận không?");
         sb.AppendLine("4. Event liên quan tới node nào khác (trước/sau/song song, cùng mã đơn, retry...)? Điền related_nodes.");
-        sb.AppendLine("5. Gọi submit_event_analysis đúng 1 lần. Ngoài kết luận cho event, BẮT BUỘC cập nhật ngữ cảnh: run_state (viết lại toàn bộ tóm tắt run đến hết event này), node_state (viết lại trạng thái node này), facts, digest. Những trường này được đưa nguyên văn vào lượt phân tích kế tiếp, nên phải ngắn gọn, chính xác, KHÔNG làm rơi các vấn đề đang mở từ ngữ cảnh cũ (trừ khi event này chứng minh đã được giải quyết — khi đó nói rõ).");
+        sb.AppendLine("5. Gọi submit_event_analysis đúng 1 lần. Trong đó: kết luận chung của lô (verdict = mức xấu nhất, summary, checks, issues, evidence, related_nodes, facts, digest) VÀ mảng events với MỘT mục cho MỖI event trong lô (event_id đúng, verdict riêng, note ngắn). Ngoài kết luận, BẮT BUỘC cập nhật ngữ cảnh: run_state (viết lại toàn bộ tóm tắt run đến hết event này), node_state (viết lại trạng thái node này), facts, digest. Những trường này được đưa nguyên văn vào lượt phân tích kế tiếp, nên phải ngắn gọn, chính xác, KHÔNG làm rơi các vấn đề đang mở từ ngữ cảnh cũ (trừ khi event này chứng minh đã được giải quyết — khi đó nói rõ).");
         sb.AppendLine();
         sb.AppendLine("# Quy tắc");
         sb.AppendLine("- Chỉ dựa trên log và đặc tả. Không suy đoán ngoài log. Từ khoá như 'error' có thể chỉ là tên trường (vd \"error\": null) — hãy đọc ngữ cảnh.");

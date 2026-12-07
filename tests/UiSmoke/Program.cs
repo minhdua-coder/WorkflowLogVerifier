@@ -55,12 +55,22 @@ static class Program
         var erepo = new EventAnalysisRepository(project.EventAnalyses, project.RunContexts);
         var run2 = logs.GetRunEvents("run-002");
         var idx37 = run2.ToList().FindIndex(e => e.Id == "37");
-        for (var i = 0; i <= idx37; i++)
+        var idxEnd = run2.ToList().FindIndex(e => e.Id == "38");   // hết lô calculate_price
+        // lô = các event LIỀN NHAU cùng node (gộp một lượt LLM)
+        var batchNoOf = new int[run2.Count]; var batchSizeOf = new int[run2.Count];
+        for (int i = 0, b = 0; i < run2.Count;)
+        {
+            var j = i; while (j + 1 < run2.Count && run2[j + 1].NodeKey == run2[i].NodeKey) j++;
+            b++; for (var k = i; k <= j; k++) { batchNoOf[k] = b; batchSizeOf[k] = j - i + 1; }
+            i = j + 1;
+        }
+        for (var i = 0; i <= idxEnd; i++)
         {
             var e = run2[i];
             var bad = e.Id == "37";
             var a = new EventAnalysis
             {
+                BatchNo = batchNoOf[i], BatchSize = batchSizeOf[i], Note = batchSizeOf[i] > 1 ? (bad ? "total=300 sai: thiếu thuế 30" : $"{e.EventType}: hợp lệ") : "",
                 RunId = "run-002", EventId = e.Id, Seq = i + 1, NodeKey = e.NodeKey, EventType = e.EventType, Time = e.CreatedAtRaw,
                 Verdict = bad ? Verdict.Fail : Verdict.Pass, Model = "gpt-demo", TotalTokens = 1800 + i * 30,
                 Summary = bad ? "total=300 nhưng subtotal 300 + tax 30 phải là 330: node tính thiếu thuế." : $"{e.EventType} của {e.NodeKey} hợp lệ so với đặc tả, nhất quán với các bước trước.",
@@ -79,7 +89,7 @@ static class Program
         }
         erepo.SetContext(new RunContext
         {
-            RunId = "run-002", ProcessedCount = idx37 + 1, TotalEvents = run2.Count, LastEventId = "37",
+            RunId = "run-002", ProcessedCount = idxEnd + 1, TotalEvents = run2.Count, LastEventId = "38",
             RunState = "Đơn hàng đã nhận và xác thực, tồn kho đủ. calculate_price trả total=300 trong khi subtotal+tax=330 → lỗi nghiêm trọng đang mở.",
             NodeStates = { ["receive_order"] = "đã chuẩn hoá 2 line → 2 item", ["validate_order"] = "đơn hợp lệ", ["check_inventory"] = "đủ hàng (sau 1 retry)", ["calculate_price"] = "total sai: 300 thay vì 330" }
         });
@@ -159,7 +169,15 @@ static class Program
                 await Task.Delay(500);
                 if (vm.CurrentAnalysis?.Verdict != Verdict.Fail) throw new Exception("Event 37 phải hiện kết quả fail");
                 Snap(win, Path.Combine(outDir, "3a-timeline.png"));
-                vm.SelectedTimelineRow = vm.Timeline.First(r => r.Seq == idx37 + 2);
+                var r37 = vm.Timeline.First(r => r.Id == "37");
+                if (r37.BatchText != $"#{batchNoOf[idx37]} · {batchSizeOf[idx37]} dòng" || batchSizeOf[idx37] != 4 || r37.Digest != "total=300 sai: thiếu thuế 30" || vm.CurrentAnalysis.BatchInfo.Length == 0) throw new Exception($"Cột Lô/nhận xét riêng sai: '{r37.BatchText}' / '{r37.Digest}'");
+                if (vm.BatchSize != 10) throw new Exception("Mặc định gộp 10 dòng/lượt");
+                vm.BatchSize = 999;
+                if (vm.BatchSize != 50) throw new Exception("Kích thước lô phải bị chặn ở 50");
+                vm.BatchSize = 0;
+                if (vm.BatchSize != 1 || !vm.BatchHint.Contains("Mỗi dòng log một lượt")) throw new Exception("Kích thước lô tối thiểu 1");
+                vm.BatchSize = 10;
+                vm.SelectedTimelineRow = vm.Timeline.First(r => r.Seq == idxEnd + 2);
                 await Task.Delay(300);
                 if (vm.CurrentAnalysis != null || !vm.TimelineNote.Contains("chưa được phân tích")) throw new Exception("Event chưa phân tích phải có ghi chú");
 

@@ -397,8 +397,13 @@ public static class LogTools
     {
         var ids = AgentTool.Arr(AgentTool.Str("event id"), "Danh sách id của event làm bằng chứng");
         var schema = AgentTool.Obj(new[] { "verdict", "summary", "digest", "run_state", "node_state" },
-            ("verdict", AgentTool.Str("Kết luận cho RIÊNG event này: pass | warning | fail | inconclusive", "pass", "warning", "fail", "inconclusive")),
-            ("summary", AgentTool.Str("1-3 câu: event này nói lên điều gì, đúng/sai so với đặc tả node, mô tả tổng thể và kết quả các bước trước.")),
+            ("verdict", AgentTool.Str("Kết luận chung cho CẢ LÔ event đang phân tích (= mức xấu nhất trong các event): pass | warning | fail | inconclusive", "pass", "warning", "fail", "inconclusive")),
+            ("summary", AgentTool.Str("1-4 câu: cả lô event này nói lên điều gì, đúng/sai so với đặc tả node, mô tả tổng thể và kết quả các bước trước.")),
+            ("events", AgentTool.Arr(AgentTool.Obj(new[] { "event_id", "verdict", "note" },
+                ("event_id", AgentTool.Str("id của event trong lô")),
+                ("verdict", AgentTool.Str("Kết luận cho RIÊNG event này: pass | warning | fail | inconclusive", "pass", "warning", "fail", "inconclusive")),
+                ("note", AgentTool.Str("Nhận xét ngắn ≤140 ký tự riêng cho event này (nó là gì, có bất thường không)"))),
+                "BẮT BUỘC: một mục cho MỖI event trong lô (đủ và đúng id), theo thứ tự thời gian")),
             ("checks", AgentTool.Arr(AgentTool.Obj(new[] { "name", "status", "detail", "evidence_ids" },
                 ("name", AgentTool.Str("Tên phép kiểm tra, vd: 'Input khớp output node trước'")),
                 ("status", AgentTool.Str("pass | fail | warn | unknown", "pass", "fail", "warn", "unknown")),
@@ -428,7 +433,7 @@ public static class LogTools
         return new AgentTool
         {
             Name = SubmitEventAnalysis,
-            Description = "Nộp kết quả phân tích event hiện tại KÈM cập nhật ngữ cảnh cho lượt sau. Gọi đúng MỘT lần.",
+            Description = "Nộp kết quả phân tích lô event hiện tại (một hoặc nhiều event liên tiếp cùng node) KÈM cập nhật ngữ cảnh cho lượt sau. Gọi đúng MỘT lần.",
             Parameters = schema,
             Handler = (a, ct) => Task.FromResult("ok")
         };

@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -115,7 +115,7 @@ LlmClient NewClient() => new(settings, fake);
 var project = new ProjectData { Workflow = wf };
 var repo = new ResultRepository(project.Results);
 var erepo = new EventAnalysisRepository(project.EventAnalyses, project.RunContexts);
-var engine = new AnalysisEngine(logs, wf, repo, erepo, settings, NewClient);
+var engine = new AnalysisEngine(logs, wf, repo, erepo, settings, NewClient) { MaxBatchEvents = 1 }; // 4a–4h: chế độ từng event; lô gộp được thử ở 4i
 var run2 = logs.GetRunEvents("run-002").ToList();
 Check(run2.Count == 22, $"Run-002 có 22 event (thực tế {run2.Count})");
 var trace = new List<string>();
@@ -209,6 +209,99 @@ Check(erepo.GetContext("run-001")!.RunState.Contains("run_state after") && !erep
     Check(cl.Endpoint == "https://e" && cl.Model == "m" && cl.ApiKey == "k" && cl.MaxOutputTokens == 5 && cl.Temperature == 0.2 && cl.OutputLanguage == "EN" && cl.Auth == AuthMode.Bearer && cl.TimeoutSeconds == 9 && cl.ApiVersion == "v", "Bản sao giữ đủ mọi thiết lập");
 }
 
+// ---------- 4i. Gộp các event LIÊN TIẾP cùng node vào một lượt LLM ----------
+{
+    // lô kỳ vọng của run-002: các đoạn liền nhau cùng node_key theo thời gian (không lọc), tối đa 10 event/lô
+    var exp = new List<List<string>>();
+    foreach (var e in run2)
+    {
+        if (exp.Count > 0 && exp[^1].Count < 10 && LogStore.KeyEquals(run2.First(x => x.Id == exp[^1][0]).NodeKey, e.NodeKey)) exp[^1].Add(e.Id);
+        else exp.Add(new List<string> { e.Id });
+    }
+    Check(exp.Select(b => b.Count).SequenceEqual(new[] { 4, 4, 6, 4, 4 }), $"Run-002 gồm 5 đoạn liên tiếp cùng node: {string.Join("+", exp.Select(b => b.Count))}");
+
+    var fake4 = new FakeLlm();
+    var proj4 = new ProjectData { Workflow = wf };
+    var repo4 = new ResultRepository(proj4.Results);
+    var erepo4 = new EventAnalysisRepository(proj4.EventAnalyses, proj4.RunContexts);
+    var eng4 = new AnalysisEngine(logs, wf, repo4, erepo4, settings, () => new LlmClient(settings, fake4)); // mặc định: gộp tối đa 10
+    Check(eng4.MaxBatchEvents == 10, "Mặc định gộp tối đa 10 event liên tiếp cùng node");
+
+    // dừng giữa chừng (sau khi xong lô thứ hai) rồi chạy tiếp
+    var cts4 = new CancellationTokenSource();
+    var tr4 = new List<string>();
+    try { await eng4.AnalyzeRunAsync("run-002", true, tr4.Add, (done, _) => { if (done >= 5) cts4.Cancel(); }, cts4.Token); Check(false, "Phải dừng khi bị huỷ (lô)"); }
+    catch (OperationCanceledException) { Check(true, "Dừng giữa chừng khi đang phân tích theo lô"); }
+    Check(erepo4.Count("run-002") == 8 && erepo4.GetContext("run-002")!.ProcessedCount == 8, $"Dừng ở ranh giới lô: đã lưu 8 event = 2 lô đầy đủ (thực tế {erepo4.Count("run-002")})");
+    var firstPrompts4 = fake4.EventPrompts.ToList();
+    fake4.EventPrompts.Clear();
+    await eng4.AnalyzeRunAsync("run-002", false, tr4.Add, (_, _) => { }, CancellationToken.None);
+    var prompts4 = firstPrompts4.Concat(fake4.EventPrompts).ToList();
+    Check(fake4.EventPrompts[0].id == run2[8].Id, "Chạy tiếp bắt đầu đúng event kế tiếp sau lô đã lưu");
+    Check(prompts4.Select(p => p.id).SequenceEqual(exp.Select(b => b[0])), "Mỗi lô đúng một lượt LLM, theo thứ tự thời gian");
+    Check(fake4.BatchSizes.SequenceEqual(new[] { 4, 4, 6, 4, 4 }), $"5 lượt LLM thay vì 22 (kích thước lô: {string.Join(",", fake4.BatchSizes)})");
+    Check(erepo4.Count("run-002") == 22 && erepo4.GetContext("run-002")!.Completed, "Hoàn tất theo lô: đủ kết quả cho mọi event");
+
+    var groups = erepo4.ForRun("run-002").GroupBy(a => a.BatchNo).Select(g => g.Select(a => a.EventId).ToList()).ToList();
+    Check(groups.Select(g => string.Join(",", g)).SequenceEqual(exp.Select(g => string.Join(",", g))), "Các event liên tiếp cùng node nằm chung một lô, giữ thứ tự thời gian");
+
+    // prompt của lô nhiều event
+    var p4 = prompts4[1].prompt; // lô validate_order (4 event)
+    Check(p4.Contains("Lô 4 event LIÊN TIẾP") && p4.Contains("### Event 1/4") && p4.Contains("### Event 4/4") && exp[1].All(id => p4.Contains($"[id={id}] time=")), "Prompt của lô liệt kê đủ từng event (id, thời gian) theo thứ tự");
+    Check(p4.Split('\n').Count(l => l.StartsWith("payload (đã giải mã")) == 4 && p4.Contains("Event liền trước trong run: [id=24]"), "Mỗi event trong lô có payload riêng; biết event liền trước lô");
+    Check(fake4.EventSystem.Contains("MỘT LÔ gồm một hoặc nhiều event LIÊN TIẾP") && fake4.EventSystem.Contains("mảng events"), "System prompt giải thích cách phân tích theo lô");
+
+    // kết quả lưu theo từng event, phần chung dùng chung của lô
+    var okA = exp[1].Select(id => erepo4.Get("run-002", id)!).ToList();
+    Check(okA.All(a => a.BatchSize == 4 && a.BatchNo == okA[0].BatchNo && a.Note == "note-" + a.EventId && a.Digest == "digest-" + exp[1][0]), "Mỗi event có nhận xét riêng; digest chung của lô");
+    Check(okA.Select(a => a.Seq).SequenceEqual(exp[1].Select(id => run2.FindIndex(e => e.Id == id) + 1)) && okA[0].TotalTokens > 0 && okA.Skip(1).All(a => a.TotalTokens == 0), "Seq đúng vị trí thật; token chỉ ghi ở event đầu lô (không cộng trùng)");
+    var fa = exp[3].Select(id => erepo4.Get("run-002", id)!).ToList();
+    Check(fa.Single(a => a.EventId == "37").Verdict == Verdict.Fail && fa.Where(a => a.EventId != "37").All(a => a.Verdict == Verdict.Pass), "Event lỗi trong lô: chỉ event đó là fail, các event khác giữ kết luận riêng");
+    Check(fa.All(a => a.Issues.Count == 1 && a.BatchSize == 4), "Vấn đề của lô được gắn chung cho cả lô");
+    var pNext = prompts4[4].prompt; // lô send_confirmation, sau lô có lỗi
+    Check(pNext.Contains("[event:37]") && pNext.Contains("(critical)") && pNext.Contains("total không cộng thuế"), "Lô kế tiếp thấy vấn đề của lô trước");
+    Check(Regex.IsMatch(pNext, @"\(4 event: ") && pNext.Contains("run_state after 38"), "Lượt trước được rút gọn theo lô; ngữ cảnh là run_state sau event CUỐI của lô trước");
+
+    // tổng hợp node: phần chung của lô chỉ tính một lần
+    var rr = repo4.Get("run-002", "receive_order")!;
+    Check(rr.Verdict == Verdict.Pass && rr.Checks.Count == 1 && !rr.Checks[0].Detail.Contains("gặp") && rr.Summary.Contains("1 lượt LLM"), "Tổng hợp node: lô 4 event chỉ tính phép kiểm tra 1 lần (không 'gặp 4 lần')");
+    var rc = repo4.Get("run-002", "calculate_price")!;
+    Check(rc.Verdict == Verdict.Fail && rc.Issues.Count == 1, "Node calculate_price: fail, issue của lô không bị đếm lặp");
+    Check(exp[2].All(id => erepo4.Get("run-002", id)!.Verdict == Verdict.Inconclusive && erepo4.Get("run-002", id)!.BatchSize == 6), "Agent không nộp được kết quả cho lô → cả lô 'chưa kết luận', đi tiếp lô sau");
+    Check(prompts4[3].prompt.Contains("Lô 4 event LIÊN TIẾP") && !prompts4[3].prompt.Contains("(chưa có — đây là event đầu tiên"), "Lô sau lô lỗi vẫn được phân tích bình thường");
+
+    // ---- xen kẽ: không gộp các đoạn không liền nhau dù cùng tên node ----
+    LogEvent Mk(string run, string id, string node, int sec) => new()
+    {
+        Id = id, WorkflowRunId = run, NodeKey = node, EventType = "node_output", RowNumber = int.Parse(id.Substring(1)),
+        CreatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(sec),
+        CreatedAtRaw = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(sec).ToString("yyyy-MM-dd HH:mm:ss.fff"),
+        PayloadJson = "{\"k\":\"" + id + "\",\"pad\":\"" + new string('x', 100) + "\"}"
+    };
+    async Task<List<int>> Sizes(IEnumerable<LogEvent> evs, string run, Action<AnalysisEngine> cfg)
+    {
+        var f = new FakeLlm();
+        var p = new ProjectData { Workflow = wf };
+        var e = new AnalysisEngine(new LogStore(evs), wf, new ResultRepository(p.Results), new EventAnalysisRepository(p.EventAnalyses, p.RunContexts), settings, () => new LlmClient(settings, f));
+        cfg(e);
+        await e.AnalyzeRunAsync(run, true, _ => { }, (_, _) => { }, CancellationToken.None);
+        return f.BatchSizes;
+    }
+    var inter = new[] { "receive_order", "receive_order", "validate_order", "receive_order", "receive_order", "receive_order", "validate_order" }
+        .Select((n, i) => Mk("run-x", "a" + (i + 1), n, i)).ToList();
+    var s1 = await Sizes(inter, "run-x", _ => { });
+    Check(s1.SequenceEqual(new[] { 2, 1, 3, 1 }), $"Node lặp lại xen kẽ: R,R | V | R,R,R | V → 4 lô riêng, không gộp đoạn không liền nhau (thực tế {string.Join(",", s1)})");
+    var sameNode = Enumerable.Range(1, 7).Select(i => Mk("run-y", "b" + i, "receive_order", i)).ToList();
+    var s2 = await Sizes(sameNode, "run-y", e => e.MaxBatchEvents = 3);
+    Check(s2.SequenceEqual(new[] { 3, 3, 1 }), $"7 event liên tiếp, tối đa 3/lô → 3,3,1 (thực tế {string.Join(",", s2)})");
+    var s3 = await Sizes(sameNode.Take(5).ToList(), "run-y", e => e.BatchPayloadBudget = 150);
+    Check(s3.SequenceEqual(new[] { 1, 1, 1, 1, 1 }), $"Tổng payload vượt ngưỡng → cắt lô, luôn có ít nhất 1 event/lô (thực tế {string.Join(",", s3)})");
+    var s4 = await Sizes(sameNode.Take(5).ToList(), "run-y", e => e.MaxBatchEvents = 1);
+    Check(s4.SequenceEqual(new[] { 1, 1, 1, 1, 1 }), "MaxBatchEvents = 1 → quay về từng event một");
+    var s5 = await Sizes(new[] { "receive_order", "receive_order", "validate_order", "receive_order" }.Select((n, i) => Mk("run-z", "c" + (i + 1), n, i)).ToList(), "run-z", e => e.ExcludedNodes = new[] { "validate_order" });
+    Check(s5.SequenceEqual(new[] { 2, 1 }), $"Node bỏ chọn nằm giữa vẫn ngăn gộp hai đoạn: R,R | (V bỏ) | R → 2,1 (thực tế {string.Join(",", s5)})");
+}
+
 // ---------- 4h. Chọn node để phân tích (node bỏ chọn bị bỏ qua + LLM biết phạm vi) ----------
 {
     var fake2 = new FakeLlm();
@@ -217,6 +310,7 @@ Check(erepo.GetContext("run-001")!.RunState.Contains("run_state after") && !erep
     var erepo3 = new EventAnalysisRepository(proj2.EventAnalyses, proj2.RunContexts);
     var eng3 = new AnalysisEngine(logs, wf, repo3, erepo3, settings, () => new LlmClient(settings, fake2))
     {
+        MaxBatchEvents = 1,
         ExcludedNodes = new[] { "VALIDATE_ORDER" } // cố ý viết hoa: so khớp không phân biệt hoa thường
     };
     var vIdx = run2.FindIndex(e => e.NodeKey == "validate_order");
@@ -383,61 +477,88 @@ sealed class FakeLlm : HttpMessageHandler
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
     }
 
+    public List<int> BatchSizes = new();
+
     string EventStep(string system, string user, int toolCount, int msgCount)
     {
-        var m = Regex.Match(user, @"## Event hiện tại cần phân tích\r?\n\[id=(?<id>\S+)\] time=(?<time>.+?) node=(?<node>\S+) type=(?<type>\S+)");
-        if (!m.Success) throw new InvalidOperationException("Không đọc được event hiện tại từ prompt:\n" + user);
-        var id = m.Groups["id"].Value;
-        var node = m.Groups["node"].Value;
-        var type = m.Groups["type"].Value;
+        // mỗi event trong lô có một dòng tiêu đề bắt đầu bằng "[id=..." (dòng "Event liền trước..." không bắt đầu như vậy)
+        var heads = Regex.Matches(user, @"^\[id=(?<id>\S+)\] time=(?<time>.+?) node=(?<node>\S+) type=(?<type>\S+)", RegexOptions.Multiline).ToList();
+        if (heads.Count == 0) throw new InvalidOperationException("Không đọc được event hiện tại từ prompt:\n" + user);
+        var ids = heads.Select(h => h.Groups["id"].Value).ToList();
+        var types = heads.Select(h => h.Groups["type"].Value).ToList();
+        var node = heads[0].Groups["node"].Value;
         EventCalls++;
-        if (msgCount == 2) // lượt đầu của event (chưa có tool/nhắc nộp)
+        if (msgCount == 2) // lượt đầu của lô (chưa có tool/nhắc nộp)
         {
-            EventPrompts.Add((id, user));
+            EventPrompts.Add((ids[0], user));
+            BatchSizes.Add(ids.Count);
             EventSystem = system;
         }
 
-        if (id == "34") return Text("Tôi chưa chắc, không nộp kết quả.");          // agent "hỏng": không gọi submit
-        if (id == "40" && toolCount == 0) return Call("get_event", new JsonObject { ["id"] = "40" });
+        if (ids.Contains("34")) return Text("Tôi chưa chắc, không nộp kết quả.");          // agent "hỏng": không gọi submit
+        if (ids.Contains("40") && toolCount == 0) return Call("get_event", new JsonObject { ["id"] = "40" });
 
         var lines = user.Split('\n');
-        var pi = Array.FindIndex(lines, l => l.StartsWith("payload (đã giải mã"));
-        var payload = pi >= 0 && pi + 1 < lines.Length ? lines[pi + 1].TrimEnd('\r') : "";
-        var quote = payload.Length > 25 ? payload[..25] : payload;
+        string PayloadOf(string id)
+        {
+            var hl = Array.FindIndex(lines, l => l.StartsWith($"[id={id}] time="));
+            var pi = hl < 0 ? -1 : Array.FindIndex(lines, hl, l => l.StartsWith("payload (đã giải mã"));
+            return pi >= 0 && pi + 1 < lines.Length ? lines[pi + 1].TrimEnd('\r') : "";
+        }
+
+        var events = new JsonArray();
+        var evidence = new JsonArray();
+        var anyWarn = false;
+        for (var j = 0; j < ids.Count; j++)
+        {
+            var warn = types[j] == "node_error";
+            anyWarn |= warn;
+            var payload = PayloadOf(ids[j]);
+            events.Add(new JsonObject { ["event_id"] = ids[j], ["verdict"] = warn ? "warning" : "pass", ["note"] = "note-" + ids[j] });
+            evidence.Add(new JsonObject { ["event_id"] = ids[j], ["quote"] = payload.Length > 25 ? payload[..25] : payload, ["note"] = "thật" });
+        }
+        var last = ids[^1];
 
         var args = new JsonObject
         {
-            ["verdict"] = type == "node_error" ? "warning" : "pass",
-            ["summary"] = $"Giả lập: event {id} của {node} hợp lệ.",
-            ["digest"] = "digest-" + id,
-            ["run_state"] = "run_state after " + id,
-            ["node_state"] = $"node_state {node} after {id}",
-            ["facts"] = new JsonArray("fact-" + id),
+            ["verdict"] = anyWarn ? "warning" : "pass",
+            ["summary"] = ids.Count == 1 ? $"Giả lập: event {ids[0]} của {node} hợp lệ." : $"Giả lập: lô {ids.Count} event {ids[0]}…{last} của {node} hợp lệ.",
+            ["digest"] = "digest-" + ids[0],
+            ["run_state"] = "run_state after " + last,
+            ["node_state"] = $"node_state {node} after {last}",
+            ["facts"] = new JsonArray("fact-" + ids[0]),
+            ["events"] = events,
             ["checks"] = new JsonArray(new JsonObject
             {
-                ["name"] = "Hợp lệ", ["status"] = type == "node_error" ? "warn" : "pass", ["detail"] = "khớp đặc tả",
-                ["evidence_ids"] = new JsonArray(id)
+                ["name"] = "Hợp lệ", ["status"] = anyWarn ? "warn" : "pass", ["detail"] = "khớp đặc tả",
+                ["evidence_ids"] = new JsonArray(ids[0])
             }),
             ["issues"] = new JsonArray(),
-            ["evidence"] = new JsonArray(new JsonObject { ["event_id"] = id, ["quote"] = quote, ["note"] = "thật" }),
+            ["evidence"] = evidence,
             ["related_nodes"] = new JsonArray()
         };
 
-        if (node == "calculate_price" && type == "node_output" && payload.Contains("\"tax\":30,\"total\":300"))
+        for (var j = 0; j < ids.Count; j++)
         {
+            var id = ids[j];
+            if (!(node == "calculate_price" && types[j] == "node_output" && PayloadOf(id).Contains("\"tax\":30,\"total\":300"))) continue;
             args["verdict"] = "fail";
             args["summary"] = "Giả lập: total không cộng thuế (300 thay vì 330).";
+            events[j]!["verdict"] = "fail";
             args["issues"] = new JsonArray(new JsonObject
             {
                 ["severity"] = "critical",
                 ["description"] = "total không cộng thuế: 300 + 30 phải là 330",
                 ["evidence_ids"] = new JsonArray(id)
             });
-            args["evidence"] = new JsonArray(
-                new JsonObject { ["event_id"] = id, ["quote"] = "\"tax\":30,\"total\":300", ["note"] = "thật" },
-                new JsonObject { ["event_id"] = "999999", ["quote"] = "không tồn tại" },
-                new JsonObject { ["event_id"] = id, ["quote"] = "cụm này không hề có trong log xyz" },
-                new JsonObject { ["event_id"] = "3", ["quote"] = "receive" });
+            var ev2 = new JsonArray();
+            for (var k = 0; k < ids.Count; k++)
+                if (k != j) ev2.Add(evidence[k]!.DeepClone());
+            ev2.Add(new JsonObject { ["event_id"] = id, ["quote"] = "\"tax\":30,\"total\":300", ["note"] = "thật" });
+            ev2.Add(new JsonObject { ["event_id"] = "999999", ["quote"] = "không tồn tại" });
+            ev2.Add(new JsonObject { ["event_id"] = id, ["quote"] = "cụm này không hề có trong log xyz" });
+            ev2.Add(new JsonObject { ["event_id"] = "3", ["quote"] = "receive" });
+            args["evidence"] = ev2;
             args["related_nodes"] = new JsonArray(new JsonObject
             {
                 ["node_key"] = "validate_order", ["relation"] = "dùng quy tắc xác thực của", ["note"] = "tổng phải khớp"

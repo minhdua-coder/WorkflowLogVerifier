@@ -102,6 +102,8 @@ public sealed class ProjectData
     public WorkflowDefinition Workflow { get; set; } = new();
     /// <summary>Các node người dùng BỎ CHỌN khi phân tích (mặc định rỗng = phân tích tất cả node). Log của các node này bị bỏ qua.</summary>
     public List<string> ExcludedNodes { get; set; } = new();
+    /// <summary>Số event liên tiếp cùng node tối đa gộp vào một lượt LLM khi phân tích (1 = từng dòng một).</summary>
+    public int MaxBatchEvents { get; set; } = 10;
     public List<NodeResult> Results { get; set; } = new();
     /// <summary>Kết quả phân tích từng dòng log (duyệt theo thời gian).</summary>
     public List<EventAnalysis> EventAnalyses { get; set; } = new();
