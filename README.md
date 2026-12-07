@@ -12,7 +12,7 @@ dotnet run --project src/App
 
 Thử nhanh bằng dữ liệu mẫu: `samples/sample_log.csv` (2 run: `run-001` đúng, `run-002` có 4 lỗi cố ý) và `samples/sample_workflow.json` (tab ② → "Nhập JSON…").
 
-> Nếu máy mới có SDK cũ hơn: `dotnet build -p:NetVer=8.0` build tạm cho .NET 8 (mã không dùng API riêng của .NET 10).
+> Dự án nhắm cố định `net10.0`, cần **.NET 10 SDK** (`winget install Microsoft.DotNet.SDK.10`).
 > Đặt thư mục dự án ở đường dẫn ngắn (vd `D:\WorkflowLogVerifier`) — đường dẫn > 260 ký tự làm MSBuild lỗi.
 
 ## Quy trình dùng

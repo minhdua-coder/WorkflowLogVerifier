@@ -1,11 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net$(NetVer)</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>WorkflowLogVerifier.Core</RootNamespace>
     <AssemblyName>WorkflowLogVerifier.Core</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
     <!-- Mã hoá API key bằng DPAPI (chỉ giải mã được bởi đúng user Windows này) -->
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="$(NetVer).0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
   </ItemGroup>
 </Project>
