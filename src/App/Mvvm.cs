@@ -113,6 +113,7 @@ public sealed class VerdictLabelConverter : IValueConverter
                 Verdict.Fail => "LỖI",
                 Verdict.Inconclusive => "CHƯA KẾT LUẬN",
                 Verdict.NoData => "KHÔNG CÓ LOG",
+                Verdict.Skipped => "BỎ QUA",
                 _ => v.ToString()
             }
             : "Chưa phân tích";

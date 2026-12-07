@@ -25,7 +25,67 @@ public sealed class NodeRowVm : ObservableObject
     public NodeResult? Result { get; init; }
     public Verdict? Verdict => Result?.Verdict;
     public string Title => IsWorkflow ? "Tổng kết workflow" : Key;
-    public string Subtitle => IsWorkflow ? "kết luận toàn bộ run" : $"{Name}".Trim();
+    public string Subtitle => IsWorkflow
+        ? "kết luận toàn bộ run"
+        : (string.IsNullOrWhiteSpace(Name) ? "" : Name.Trim() + " · ") + $"{EventCount} event";
+
+    // ---- chọn node để phân tích (mặc định chọn hết)
+    bool _selected = true;
+    public bool InitialSelected { init => _selected = value; }
+    public Action<NodeRowVm>? OnToggle { get; init; }
+    public bool CanSelect => !IsWorkflow;
+    public bool IsSelected
+    {
+        get => _selected;
+        set { if (Set(ref _selected, value) && !IsWorkflow) OnToggle?.Invoke(this); }
+    }
+}
+
+/// <summary>Một dòng log trong dòng thời gian của run + kết quả phân tích của nó (nếu có).</summary>
+public sealed class EventRowVm : ObservableObject
+{
+    public int Seq { get; init; }
+    public LogEvent Event { get; init; } = null!;
+    public string Id => Event.Id;
+    public string NodeKey => Event.NodeKey;
+    public string EventType => Event.EventType;
+    public string TimeText => Event.CreatedAtRaw;
+
+    EventAnalysis? _analysis;
+    public EventAnalysis? Analysis
+    {
+        get => _analysis;
+        set
+        {
+            if (ReferenceEquals(_analysis, value)) return;
+            _analysis = value;
+            Raise(nameof(Analysis)); Raise(nameof(Verdict)); Raise(nameof(StatusText)); Raise(nameof(Digest)); Raise(nameof(IssueMark));
+        }
+    }
+
+    bool _excluded;
+    public bool IsExcluded
+    {
+        get => _excluded;
+        set
+        {
+            if (!Set(ref _excluded, value)) return;
+            Raise(nameof(Verdict)); Raise(nameof(StatusText)); Raise(nameof(Digest)); Raise(nameof(IssueMark));
+        }
+    }
+
+    public Verdict? Verdict => IsExcluded ? null : Analysis?.Verdict;
+    public string StatusText => IsExcluded ? "bỏ qua"
+        : Analysis == null ? "chưa phân tích"
+        : Analysis.Verdict switch
+        {
+            Core.Models.Verdict.Pass => "ĐẠT",
+            Core.Models.Verdict.Warning => "CẢNH BÁO",
+            Core.Models.Verdict.Fail => "LỖI",
+            _ => "CHƯA KẾT LUẬN"
+        };
+    public string Digest => IsExcluded ? "(node bỏ chọn)" : Analysis == null ? "" : (string.IsNullOrWhiteSpace(Analysis.Digest) ? Analysis.Summary : Analysis.Digest);
+    public string IssueMark => !IsExcluded && Analysis is { Issues.Count: > 0 } a ? $"⚠{a.Issues.Count}" : "";
 }
 
 public sealed class ChatItemVm
@@ -53,6 +113,7 @@ public sealed class MainViewModel : ObservableObject
     readonly Dispatcher _ui = Application.Current.Dispatcher;
     readonly DispatcherTimer _saveTimer = new() { Interval = TimeSpan.FromMilliseconds(900) };
     readonly DispatcherTimer _settingsTimer = new() { Interval = TimeSpan.FromMilliseconds(700) };
+    readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
 
     ProjectData _project = new();
     string _projectPath = Storage.DefaultProjectPath;
@@ -67,6 +128,9 @@ public sealed class MainViewModel : ObservableObject
         Settings = settings;
         Results = new ResultRepository(_project.Results);
         Results.Changed += OnResultsChanged;
+        Analyses = new EventAnalysisRepository(_project.EventAnalyses, _project.RunContexts);
+        Analyses.Changed += OnResultsChanged;
+        _refreshTimer.Tick += (_, _) => { _refreshTimer.Stop(); RefreshAnalysisViews(); };
 
         _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); SaveProjectNow(); };
         _settingsTimer.Tick += (_, _) => { _settingsTimer.Stop(); SaveSettingsNow(); };
@@ -86,8 +150,11 @@ public sealed class MainViewModel : ObservableObject
         ImportWorkflowCommand = new RelayCommand(ImportWorkflow, () => IsIdle);
         ExportWorkflowCommand = new RelayCommand(ExportWorkflow);
 
-        AnalyzeAllCommand = new AsyncCommand(AnalyzeAllAsync, () => IsIdle);
-        AnalyzeSelectedCommand = new AsyncCommand(AnalyzeSelectedAsync, () => IsIdle && SelectedRow != null);
+        AnalyzeRunCommand = new AsyncCommand(() => AnalyzeRunAsync(false), () => IsIdle && SelectedRun != null);
+        RestartRunCommand = new AsyncCommand(() => AnalyzeRunAsync(true), () => IsIdle && SelectedRun != null);
+        FinalizeCommand = new AsyncCommand(FinalizeRunAsync, () => IsIdle && SelectedRun != null);
+        SelectAllNodesCommand = new RelayCommand(() => SetAllNodes(true), () => IsIdle);
+        SelectNoNodesCommand = new RelayCommand(() => SetAllNodes(false), () => IsIdle);
         CancelCommand = new RelayCommand(() => _cts?.Cancel(), () => !IsIdle);
         DeleteResultsCommand = new RelayCommand(DeleteResults, () => IsIdle && SelectedRun != null);
         ExportReportCommand = new RelayCommand(ExportReport, () => SelectedRun != null);
@@ -121,6 +188,7 @@ public sealed class MainViewModel : ObservableObject
     public LlmSettings Settings { get; }
     public AuthMode[] AuthModes { get; } = Enum.GetValues<AuthMode>();
     public ResultRepository Results { get; private set; }
+    public EventAnalysisRepository Analyses { get; private set; }
     public WorkflowDefinition Workflow => _project.Workflow;
 
     string _statusText = "Sẵn sàng. Bắt đầu bằng việc chọn file CSV ở tab ①.";
@@ -133,7 +201,7 @@ public sealed class MainViewModel : ObservableObject
     public int SelectedTabIndex
     {
         get => _tab;
-        set { if (Set(ref _tab, value) && value == 2) RebuildRows(); }
+        set { if (Set(ref _tab, value) && value == 2) RefreshAnalysisViews(); }
     }
 
     bool _isBusy;
@@ -234,6 +302,7 @@ public sealed class MainViewModel : ObservableObject
     void UseProject(ProjectData p, string path)
     {
         Results.Changed -= OnResultsChanged;
+        Analyses.Changed -= OnResultsChanged;
         Workflow.PropertyChanged -= OnWorkflowChanged;
         Workflow.Nodes.CollectionChanged -= OnNodesCollectionChanged;
         foreach (var n in Workflow.Nodes) n.PropertyChanged -= OnNodeChanged;
@@ -243,6 +312,9 @@ public sealed class MainViewModel : ObservableObject
         _logs = LogStore.Empty;
         Results = new ResultRepository(_project.Results);
         Results.Changed += OnResultsChanged;
+        Analyses = new EventAnalysisRepository(_project.EventAnalyses, _project.RunContexts);
+        Analyses.Changed += OnResultsChanged;
+        _timelineRun = null;
         Workflow.PropertyChanged += OnWorkflowChanged;
         HookWorkflow();
 
@@ -256,8 +328,10 @@ public sealed class MainViewModel : ObservableObject
         TraceText = "";
         Raise(nameof(Workflow));
         Raise(nameof(Results));
+        Raise(nameof(Analyses));
         Raise(nameof(WindowTitle));
         Raise(nameof(ProjectPath));
+        RefreshAnalysisViews();
     }
 
     void HookWorkflow()
@@ -278,7 +352,7 @@ public sealed class MainViewModel : ObservableObject
         if (e.OldItems != null) foreach (NodeSpec n in e.OldItems) n.PropertyChanged -= OnNodeChanged;
         if (e.NewItems != null) foreach (NodeSpec n in e.NewItems) n.PropertyChanged += OnNodeChanged;
         MarkDirty();
-        if (SelectedTabIndex == 2 && IsIdle) RebuildRows();
+        if (SelectedTabIndex == 2 && IsIdle) RefreshAnalysisViews();
     }
 
     // ================================================================ Tab 1: log CSV
@@ -310,7 +384,7 @@ public sealed class MainViewModel : ObservableObject
             MarkDirty();
             RefreshFilterOptions();
             ApplyEventFilter();
-            RebuildRows();
+            RefreshAnalysisViews();
             RebuildChat();
             CommandManager.InvalidateRequerySuggested();
         }
@@ -519,8 +593,11 @@ public sealed class MainViewModel : ObservableObject
 
     // ================================================================ Tab 3: phân tích
 
-    public ICommand AnalyzeAllCommand { get; }
-    public ICommand AnalyzeSelectedCommand { get; }
+    public ICommand AnalyzeRunCommand { get; }
+    public ICommand RestartRunCommand { get; }
+    public ICommand FinalizeCommand { get; }
+    public ICommand SelectAllNodesCommand { get; }
+    public ICommand SelectNoNodesCommand { get; }
     public ICommand CancelCommand { get; }
     public ICommand DeleteResultsCommand { get; }
     public ICommand ExportReportCommand { get; }
@@ -570,20 +647,149 @@ public sealed class MainViewModel : ObservableObject
     string _progressText = "";
     public string ProgressText { get => _progressText; set => Set(ref _progressText, value); }
 
+    // ---- chọn node để phân tích -------------------------------------------------
+
+    bool IsExcludedKey(string key) => _project.ExcludedNodes.Any(x => LogStore.KeyEquals(x, key));
+
+    /// <summary>Node bỏ chọn còn tồn tại trong định nghĩa workflow (bỏ tên node đã xoá/đổi).</summary>
+    List<string> ExcludedNow() => _project.ExcludedNodes.Where(k => Workflow.Find(k) != null).ToList();
+
+    public string ScopeInfo
+    {
+        get
+        {
+            var total = Workflow.Nodes.Count;
+            var ex = ExcludedNow();
+            if (total == 0) return "Chưa có node nào (tab ②).";
+            if (ex.Count == 0) return $"Đã chọn tất cả {total} node.";
+            var skipped = SelectedRun == null ? 0 : _logs.GetRunEvents(SelectedRun.RunId).Count(e => IsExcludedKey(e.NodeKey));
+            return $"Đã chọn {total - ex.Count}/{total} node — sẽ BỎ QUA {skipped} event của: {string.Join(", ", ex)}. LLM được cho biết phạm vi này.";
+        }
+    }
+
+    void OnNodeToggled(NodeRowVm r)
+    {
+        _project.ExcludedNodes.RemoveAll(k => LogStore.KeyEquals(k, r.Key));
+        if (!r.IsSelected) _project.ExcludedNodes.Add(r.Key);
+        MarkDirty();
+        Raise(nameof(ScopeInfo));
+        RefreshTimeline();
+    }
+
+    void SetAllNodes(bool selected)
+    {
+        _project.ExcludedNodes.Clear();
+        if (!selected) _project.ExcludedNodes.AddRange(Workflow.Nodes.Select(n => n.Key));
+        MarkDirty();
+        RefreshAnalysisViews();
+    }
+
+    // ---- làm mới các khung hiển thị -----------------------------------------------
+
     void OnResultsChanged()
     {
+        // có thể gọi từ luồng nền, nhiều lần liên tiếp → gom lại mỗi 250 ms
         _ui.BeginInvoke(() =>
         {
-            RebuildRows();
             MarkDirty();
+            if (!_refreshTimer.IsEnabled) _refreshTimer.Start();
         });
     }
+
+    void RefreshAnalysisViews()
+    {
+        RebuildRows();
+        RefreshTimeline();
+        RefreshContext();
+    }
+
+    // ---- timeline từng dòng log -----------------------------------------------------
+
+    string? _timelineRun;
+    ObservableCollection<EventRowVm> _timeline = new();
+    public ObservableCollection<EventRowVm> Timeline { get => _timeline; private set => Set(ref _timeline, value); }
+
+    EventRowVm? _selectedTimelineRow;
+    public EventRowVm? SelectedTimelineRow
+    {
+        get => _selectedTimelineRow;
+        set { if (Set(ref _selectedTimelineRow, value)) RaiseTimelineDetail(); }
+    }
+
+    public EventAnalysis? CurrentAnalysis => SelectedTimelineRow is { IsExcluded: false } r ? r.Analysis : null;
+    public LogEvent? SelectedTimelineEvent => SelectedTimelineRow?.Event;
+    public string TimelineNote => SelectedTimelineRow switch
+    {
+        null => "Chọn một dòng log ở bảng trên để xem phân tích của nó.",
+        { IsExcluded: true } r => $"Event này thuộc node “{r.NodeKey}” đã BỎ CHỌN nên không được phân tích.",
+        { Analysis: null } => "Event này chưa được phân tích. Bấm “▶ Phân tích / tiếp tục”.",
+        _ => ""
+    };
+
+    void RaiseTimelineDetail()
+    {
+        Raise(nameof(CurrentAnalysis));
+        Raise(nameof(SelectedTimelineEvent));
+        Raise(nameof(TimelineNote));
+    }
+
+    string _timelineInfo = "";
+    public string TimelineInfo { get => _timelineInfo; private set => Set(ref _timelineInfo, value); }
+
+    void RefreshTimeline()
+    {
+        var run = SelectedRun?.RunId;
+        if (run == null)
+        {
+            _timelineRun = null;
+            Timeline = new ObservableCollection<EventRowVm>();
+            SelectedTimelineRow = null;
+            TimelineInfo = "";
+            return;
+        }
+        var events = _logs.GetRunEvents(run);
+        if (_timelineRun != run || Timeline.Count != events.Count || (events.Count > 0 && !ReferenceEquals(Timeline[0].Event, events[0])))
+        {
+            var keep = SelectedTimelineRow?.Id;
+            var rows = new ObservableCollection<EventRowVm>();
+            for (var i = 0; i < events.Count; i++) rows.Add(new EventRowVm { Seq = i + 1, Event = events[i] });
+            _timelineRun = run;
+            Timeline = rows;
+            SelectedTimelineRow = keep == null ? null : rows.FirstOrDefault(r => r.Id == keep);
+        }
+        var map = new Dictionary<string, EventAnalysis>();
+        foreach (var a in Analyses.ForRun(run)) map[a.EventId] = a;
+        foreach (var r in Timeline)
+        {
+            r.IsExcluded = IsExcludedKey(r.NodeKey);
+            r.Analysis = r.IsExcluded ? null : map.GetValueOrDefault(r.Id);
+        }
+        var toDo = Timeline.Count(r => !r.IsExcluded);
+        var done = Timeline.Count(r => r.Analysis != null);
+        var bad = Timeline.Count(r => r.Analysis is { Verdict: Verdict.Fail or Verdict.Warning });
+        TimelineInfo = $"{done}/{toDo} event đã phân tích" + (Timeline.Count != toDo ? $" · {Timeline.Count - toDo} event bỏ qua (node bỏ chọn)" : "")
+                     + (bad > 0 ? $" · {bad} có cảnh báo/lỗi" : "");
+        RaiseTimelineDetail();
+    }
+
+    string _contextText = "";
+    public string ContextText { get => _contextText; private set => Set(ref _contextText, value); }
+
+    void RefreshContext()
+    {
+        var run = SelectedRun?.RunId;
+        ContextText = run == null ? "" : EventAnalysisFormatter.ContextText(Analyses.GetContext(run));
+    }
+
+    int _analysisSubTab;
+    public int AnalysisSubTab { get => _analysisSubTab; set => Set(ref _analysisSubTab, value); }
 
     void RebuildRows()
     {
         var keep = SelectedRow?.Key;
         Rows.Clear();
         var run = SelectedRun?.RunId;
+        Raise(nameof(ScopeInfo));
         if (run == null)
         {
             SelectedRow = null;
@@ -603,7 +809,9 @@ public sealed class MainViewModel : ObservableObject
                 Name = n.Name,
                 OrderText = n.Order.ToString(),
                 Result = Results.Get(run, n.Key),
-                EventCount = _logs.GetNodeEvents(run, n.Key).Count
+                EventCount = _logs.GetNodeEvents(run, n.Key).Count,
+                InitialSelected = !IsExcludedKey(n.Key),
+                OnToggle = OnNodeToggled
             });
         SelectedRow = Rows.FirstOrDefault(r => keep != null && r.Key == keep) ?? Rows.FirstOrDefault();
         // buộc cập nhật panel chi tiết khi kết quả thay đổi mà selection giữ nguyên key
@@ -647,30 +855,41 @@ public sealed class MainViewModel : ObservableObject
         if (TraceText.Length > 200_000) TraceText = TraceText[^150_000..];
     }
 
-    Task AnalyzeAllAsync()
+    void OnProgress(int done, int total)
+        => _ui.BeginInvoke(() =>
+        {
+            ProgressValue = total == 0 ? 0 : (double)done / total;
+            ProgressText = done >= total - 1 ? "tổng hợp…" : $"{done}/{total - 1} event";
+        });
+
+    Task AnalyzeRunAsync(bool restart)
     {
         if (!Preflight(out var run)) return Task.CompletedTask;
-        return RunAnalysisAsync("Phân tích tất cả node + tổng kết", async (engine, trace, ct) =>
-            await engine.AnalyzeAllAsync(run, trace, (done, total) => _ui.BeginInvoke(() =>
-            {
-                ProgressValue = total == 0 ? 0 : (double)done / total;
-                ProgressText = $"{done}/{total}";
-            }), ct));
+        if (Workflow.Nodes.All(n => IsExcludedKey(n.Key)))
+        {
+            MessageBox.Show("Chưa chọn node nào để phân tích. Hãy tick ít nhất một node ở danh sách bên trái.", "Chưa chọn node",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        var has = Analyses.Count(run) > 0;
+        if (restart && has &&
+            MessageBox.Show($"Làm lại từ đầu sẽ XOÁ toàn bộ kết quả từng dòng log, ngữ cảnh tích luỹ và kết luận node của run '{run}'. Tiếp tục?",
+                "Làm lại từ đầu", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return Task.CompletedTask;
+        var title = restart || !has ? "Phân tích từng dòng log theo thời gian" : "Tiếp tục phân tích";
+        return RunAnalysisAsync(title, (engine, trace, ct) => engine.AnalyzeRunAsync(run, restart, trace, OnProgress, ct));
     }
 
-    Task AnalyzeSelectedAsync()
+    Task FinalizeRunAsync()
     {
-        if (SelectedRow == null || !Preflight(out var run)) return Task.CompletedTask;
-        var row = SelectedRow;
-        return RunAnalysisAsync("Phân tích " + row.Title, async (engine, trace, ct) =>
+        if (!Preflight(out var run)) return Task.CompletedTask;
+        if (Analyses.Count(run) == 0)
         {
-            if (row.IsWorkflow) await engine.AnalyzeWorkflowAsync(run, trace, ct);
-            else
-            {
-                var node = Workflow.Find(row.Key) ?? throw new InvalidOperationException("Không tìm thấy node " + row.Key);
-                await engine.AnalyzeNodeAsync(run, node, trace, ct);
-            }
-        });
+            MessageBox.Show("Run này chưa có kết quả phân tích từng dòng log. Hãy bấm “▶ Phân tích / tiếp tục” trước.", "Chưa có kết quả",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        return RunAnalysisAsync("Tổng hợp theo node + tổng kết workflow", (engine, trace, ct) => engine.FinalizeAsync(run, trace, OnProgress, ct));
     }
 
     async Task RunAnalysisAsync(string title, Func<AnalysisEngine, Action<string>, CancellationToken, Task> work)
@@ -681,7 +900,9 @@ public sealed class MainViewModel : ObservableObject
         ProgressText = "";
         StatusText = title + " …";
         AppendTrace("▶ " + title);
-        var engine = new AnalysisEngine(_logs, Workflow, Results, Settings.Clone());
+        var excluded = ExcludedNow();
+        AppendTrace(excluded.Count == 0 ? "ℹ Phạm vi: tất cả node." : $"ℹ Phạm vi: bỏ chọn {string.Join(", ", excluded)} — event của các node này bị bỏ qua.");
+        var engine = new AnalysisEngine(_logs, Workflow, Results, Analyses, Settings.Clone()) { ExcludedNodes = excluded };
         Action<string> trace = s => _ui.BeginInvoke(() => AppendTrace(s));
         try
         {
@@ -707,7 +928,7 @@ public sealed class MainViewModel : ObservableObject
             IsBusy = false;
             _cts?.Dispose();
             _cts = null;
-            RebuildRows();
+            RefreshAnalysisViews();
             SaveProjectNow();
         }
     }
@@ -715,9 +936,10 @@ public sealed class MainViewModel : ObservableObject
     void DeleteResults()
     {
         if (SelectedRun == null) return;
-        if (MessageBox.Show($"Xoá toàn bộ kết quả phân tích đã lưu của run '{SelectedRun.RunId}'?", "Xoá kết quả",
+        if (MessageBox.Show($"Xoá toàn bộ kết quả phân tích đã lưu của run '{SelectedRun.RunId}' (từng dòng log, ngữ cảnh, kết luận node)?", "Xoá kết quả",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
         Results.RemoveRun(SelectedRun.RunId);
+        Analyses.RemoveRun(SelectedRun.RunId);
     }
 
     void ExportReport()
@@ -738,12 +960,31 @@ public sealed class MainViewModel : ObservableObject
             .OrderBy(r => r.IsWorkflowLevel ? 0 : 1)
             .ThenBy(r => Workflow.Nodes.ToList().FindIndex(n => LogStore.KeyEquals(n.Key, r.NodeKey)))
             .ToList();
+        var ex = ExcludedNow();
+        sb.AppendLine(ex.Count == 0
+            ? "**Phạm vi:** tất cả node được phân tích."
+            : $"**Phạm vi:** KHÔNG phân tích node {string.Join(", ", ex)} (event của chúng bị bỏ qua).");
+        sb.AppendLine();
         if (list.Count == 0) sb.AppendLine("(Chưa có kết quả phân tích.)");
         foreach (var r in list)
         {
             sb.AppendLine("---");
             sb.AppendLine("```");
             sb.AppendLine(ResultFormatter.ToText(r).TrimEnd());
+            sb.AppendLine("```");
+        }
+        sb.AppendLine();
+        sb.AppendLine("## Ngữ cảnh tích luỹ cuối cùng");
+        sb.AppendLine("```");
+        sb.AppendLine(EventAnalysisFormatter.ContextText(Analyses.GetContext(SelectedRun.RunId)).TrimEnd());
+        sb.AppendLine("```");
+        sb.AppendLine();
+        sb.AppendLine("## Phân tích từng dòng log (theo thời gian)");
+        foreach (var a in Analyses.ForRun(SelectedRun.RunId))
+        {
+            sb.AppendLine("---");
+            sb.AppendLine("```");
+            sb.AppendLine(EventAnalysisFormatter.ToText(a).TrimEnd());
             sb.AppendLine("```");
         }
         File.WriteAllText(dlg.FileName, sb.ToString(), new UTF8Encoding(true));
@@ -772,7 +1013,7 @@ public sealed class MainViewModel : ObservableObject
     string _chatStatus = "";
     public string ChatStatus { get => _chatStatus; set => Set(ref _chatStatus, value); }
 
-    ChatEngine NewChatEngine() => new(_logs, Workflow, Results, Settings.Clone());
+    ChatEngine NewChatEngine() => new(_logs, Workflow, Results, Analyses, Settings.Clone());
 
     void RebuildChat()
     {
@@ -865,7 +1106,8 @@ public sealed class MainViewModel : ObservableObject
             var run = Runs.FirstOrDefault(r => r.RunId == c.Result.RunId);
             if (run != null) SelectedRun = run;
             SelectedTabIndex = 2;
-            RebuildRows();
+            RefreshAnalysisViews();
+            AnalysisSubTab = 1;
             SelectedRow = Rows.FirstOrDefault(r => LogStore.KeyEquals(r.Key, c.Result.NodeKey));
         }
     }

@@ -33,15 +33,17 @@ public sealed class ChatEngine
     readonly LogStore _logs;
     readonly WorkflowDefinition _wf;
     readonly ResultRepository _results;
+    readonly EventAnalysisRepository _eventResults;
     readonly LlmSettings _settings;
     readonly Func<LlmClient> _clientFactory;
 
-    public ChatEngine(LogStore logs, WorkflowDefinition wf, ResultRepository results, LlmSettings settings,
-                      Func<LlmClient>? clientFactory = null)
+    public ChatEngine(LogStore logs, WorkflowDefinition wf, ResultRepository results, EventAnalysisRepository eventResults,
+                      LlmSettings settings, Func<LlmClient>? clientFactory = null)
     {
         _logs = logs;
         _wf = wf;
         _results = results;
+        _eventResults = eventResults;
         _settings = settings;
         _clientFactory = clientFactory ?? (() => new LlmClient(settings));
     }
@@ -58,9 +60,11 @@ public sealed class ChatEngine
             Logs = _logs,
             Workflow = _wf,
             Results = _results,
+            EventResults = _eventResults,
             DefaultRunId = () => currentRunId
         };
         var tools = LogTools.BuildSavedResultTools(env);
+        tools.AddRange(LogTools.BuildEventAnalysisTools(env));
         tools.AddRange(LogTools.BuildLogTools(env));
 
         var steps = new List<string>();
@@ -81,7 +85,11 @@ public sealed class ChatEngine
         sb.AppendLine($"Run đang chọn trong giao diện: {runId ?? "(chưa chọn)"}. Các run trong file log: {string.Join(", ", _logs.Runs.Select(r => r.RunId).Take(20))}.");
         sb.AppendLine();
         sb.AppendLine("# Nguồn dữ liệu");
-        sb.AppendLine("1. KẾT QUẢ PHÂN TÍCH ĐÃ LƯU (list_saved_results, search_saved_results, get_saved_result) — tra cứu ĐẦU TIÊN.");
+        sb.AppendLine("1. KẾT QUẢ PHÂN TÍCH ĐÃ LƯU — tra cứu ĐẦU TIÊN:");
+        sb.AppendLine("   - kết luận theo node và tổng kết workflow (list_saved_results, search_saved_results, get_saved_result);");
+        sb.AppendLine("   - kết quả phân tích TỪNG DÒNG LOG theo thời gian, kèm node liên quan và dữ kiện ghi nhận (list_event_analyses, get_event_analysis, search_event_analyses);");
+        sb.AppendLine("   - ngữ cảnh tích luỹ của run: tóm tắt run và trạng thái từng node (get_run_context).");
+        sb.AppendLine("   - Người dùng có thể đã BỎ CHỌN một số node khi phân tích: event của các node đó không có kết quả (xem phần 'Phạm vi' của get_run_context). Đừng nói chúng 'chạy sai' chỉ vì thiếu kết quả; hãy nói rõ là chưa được phân tích.");
         sb.AppendLine("2. LOG GỐC (get_node_events, get_event, search_events, get_run_overview) — dùng để kiểm chứng lại, hoặc khi kết quả đã lưu không đủ/không có.");
         sb.AppendLine("3. Định nghĩa workflow (get_workflow_definition).");
         sb.AppendLine();

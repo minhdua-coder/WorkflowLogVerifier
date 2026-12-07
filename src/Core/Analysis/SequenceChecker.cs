@@ -21,10 +21,14 @@ public sealed class SequenceReport
 /// <summary>Kiểm tra tất định (không dùng LLM): thiếu node, node lạ, sai thứ tự chạy, thời gian lỗi.</summary>
 public static class SequenceChecker
 {
-    public static SequenceReport Check(LogStore logs, WorkflowDefinition wf, string runId)
+    /// <param name="excluded">Node người dùng không chọn phân tích: không tính là thiếu node, không xét thứ tự/từ khoá lỗi của chúng.</param>
+    public static SequenceReport Check(LogStore logs, WorkflowDefinition wf, string runId, IReadOnlyCollection<string>? excluded = null)
     {
         var rep = new SequenceReport();
         var events = logs.GetRunEvents(runId);
+        bool Ex(string key) => excluded != null && excluded.Any(x => LogStore.KeyEquals(x, key));
+        var selected = wf.Nodes.Where(n => !Ex(n.Key)).ToList();
+        var skippedNodes = wf.Nodes.Where(n => Ex(n.Key)).Select(n => n.Key).ToList();
         void AddEv(LogEvent e, string note)
         {
             if (rep.Evidence.Any(x => x.EventId == e.Id)) return;
@@ -38,14 +42,20 @@ public static class SequenceChecker
         // 1. Thiếu node
         var present = new List<(NodeSpec spec, LogEvent first, LogEvent last)>();
         var missing = new List<NodeSpec>();
-        foreach (var n in wf.Nodes)
+        foreach (var n in selected)
         {
             var list = logs.GetNodeEvents(runId, n.Key);
             if (list.Count == 0) missing.Add(n);
             else present.Add((n, list[0], list[^1]));
         }
         rep.Checks.Add(missing.Count == 0
-            ? new CheckItem { Name = "Đủ node", Status = CheckStatus.Pass, Detail = $"Cả {wf.Nodes.Count} node đều có log." }
+            ? new CheckItem
+            {
+                Name = "Đủ node", Status = CheckStatus.Pass,
+                Detail = skippedNodes.Count == 0
+                    ? $"Cả {wf.Nodes.Count} node đều có log."
+                    : $"Cả {selected.Count} node được chọn đều có log (không xét node bỏ chọn: {string.Join(", ", skippedNodes)})."
+            }
             : new CheckItem
             {
                 Name = "Đủ node",
@@ -116,7 +126,7 @@ public static class SequenceChecker
 
         // 5. Dấu hiệu lỗi trong toàn run
         var sus = new List<(string key, NodeStats st)>();
-        foreach (var k in logs.Runs.First(r => r.RunId == runId).NodeKeys)
+        foreach (var k in logs.Runs.First(r => r.RunId == runId).NodeKeys.Where(k => !Ex(k)))
         {
             var st = logs.GetNodeStats(runId, k);
             if (st.SuspiciousCount > 0) sus.Add((k, st));

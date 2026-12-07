@@ -11,6 +11,8 @@ public sealed class ToolEnv
     public required LogStore Logs { get; init; }
     public required WorkflowDefinition Workflow { get; init; }
     public required ResultRepository Results { get; init; }
+    /// <summary>Kết quả phân tích từng dòng log + ngữ cảnh tích luỹ (có thể null khi chưa dùng).</summary>
+    public EventAnalysisRepository? EventResults { get; init; }
     /// <summary>Run mặc định khi agent không truyền run_id.</summary>
     public Func<string?> DefaultRunId { get; init; } = () => null;
 
@@ -31,6 +33,7 @@ public sealed class ToolEnv
 public static class LogTools
 {
     public const string SubmitVerdict = "submit_verdict";
+    public const string SubmitEventAnalysis = "submit_event_analysis";
 
     public static List<AgentTool> BuildLogTools(ToolEnv env)
     {
@@ -129,6 +132,100 @@ public static class LogTools
             }
         };
     }
+
+    /// <summary>Tool tra cứu kết quả phân tích TỪNG DÒNG LOG đã lưu và ngữ cảnh tích luỹ của run.</summary>
+    public static List<AgentTool> BuildEventAnalysisTools(ToolEnv env)
+    {
+        var runIdP = ("run_id", AgentTool.Str("workflow_run_id (bỏ trống = run hiện tại)"));
+        return new List<AgentTool>
+        {
+            new()
+            {
+                Name = "list_event_analyses",
+                Description = "Liệt kê kết quả phân tích ĐÃ LƯU của từng dòng log (theo thời gian tăng dần): verdict + tóm tắt 1 dòng. Có thể lọc theo node_key/verdict và phân trang. Dùng để xem lại chuyện gì đã xảy ra ở các bước trước.",
+                Parameters = AgentTool.Obj(null,
+                    runIdP,
+                    ("node_key", AgentTool.Str("Chỉ lấy event của node này (tuỳ chọn)")),
+                    ("verdict", AgentTool.Str("Chỉ lấy verdict này (tuỳ chọn)", "pass", "warning", "fail", "inconclusive")),
+                    ("offset", AgentTool.Int("Bỏ qua bao nhiêu kết quả đầu (mặc định 0)")),
+                    ("limit", AgentTool.Int("Số kết quả tối đa (mặc định 30, tối đa 100)"))),
+                Handler = (a, ct) => Task.FromResult(ListEventAnalyses(env, a))
+            },
+            new()
+            {
+                Name = "get_event_analysis",
+                Description = "Đọc chi tiết kết quả phân tích đã lưu của MỘT dòng log theo id: tóm tắt, phép kiểm tra, vấn đề, node liên quan, dữ kiện ghi nhận, bằng chứng.",
+                Parameters = AgentTool.Obj(new[] { "id" }, ("id", AgentTool.Str("id của event")), runIdP),
+                Handler = (a, ct) => Task.FromResult(GetEventAnalysis(env, a))
+            },
+            new()
+            {
+                Name = "search_event_analyses",
+                Description = "Tìm theo từ khoá trong kết quả phân tích từng dòng log đã lưu (tóm tắt, vấn đề, dữ kiện, quote...).",
+                Parameters = AgentTool.Obj(new[] { "query" },
+                    ("query", AgentTool.Str("Từ khoá, cách nhau bằng dấu cách")),
+                    runIdP,
+                    ("node_key", AgentTool.Str("Giới hạn trong node này (tuỳ chọn)")),
+                    ("limit", AgentTool.Int("Số kết quả tối đa (mặc định 10)"))),
+                Handler = (a, ct) => Task.FromResult(SearchEventAnalyses(env, a))
+            },
+            new()
+            {
+                Name = "get_run_context",
+                Description = "Đọc NGỮ CẢNH TÍCH LUỸ của một run: tóm tắt toàn run và trạng thái từng node (do agent cập nhật sau mỗi dòng log).",
+                Parameters = AgentTool.Obj(null, runIdP),
+                Handler = (a, ct) => Task.FromResult(GetRunContext(env, a))
+            }
+        };
+    }
+
+    static EventAnalysisRepository Repo(ToolEnv env)
+        => env.EventResults ?? throw new ToolException("Chưa có kết quả phân tích từng dòng log.");
+
+    static string RunOrDefault(ToolEnv env, JsonObject a)
+        => a.Str("run_id") ?? env.DefaultRunId() ?? (env.Logs.Runs.Count == 1 ? env.Logs.Runs[0].RunId : throw new ToolException("Cần run_id."));
+
+    static string ListEventAnalyses(ToolEnv env, JsonObject a)
+    {
+        var run = RunOrDefault(env, a);
+        IEnumerable<EventAnalysis> list = Repo(env).ForRun(run);
+        var node = a.Str("node_key");
+        if (node != null) list = list.Where(x => LogStore.KeyEquals(x.NodeKey, node));
+        var verdict = a.Str("verdict");
+        if (verdict != null) list = list.Where(x => string.Equals(x.Verdict.ToString(), verdict, StringComparison.OrdinalIgnoreCase));
+        var all = list.ToList();
+        if (all.Count == 0) return $"Chưa có kết quả phân tích từng dòng log nào cho run '{run}'" + (node != null ? $", node '{node}'" : "") + ".";
+        var offset = Math.Max(0, a.Int("offset", 0));
+        var limit = Math.Clamp(a.Int("limit", 30), 1, 100);
+        var sb = new StringBuilder();
+        sb.AppendLine($"Run {run}: {all.Count} kết quả (hiện {Math.Min(limit, Math.Max(0, all.Count - offset))} từ vị trí {offset}; thời gian tăng dần)");
+        foreach (var x in all.Skip(offset).Take(limit)) sb.AppendLine("- " + EventAnalysisFormatter.OneLine(x));
+        if (offset + limit < all.Count) sb.AppendLine($"(còn tiếp: gọi lại với offset={offset + limit})");
+        return sb.ToString();
+    }
+
+    static string GetEventAnalysis(ToolEnv env, JsonObject a)
+    {
+        var id = a.Str("id") ?? throw new ToolException("Thiếu id.");
+        var x = Repo(env).Find(id, a.Str("run_id") ?? env.DefaultRunId());
+        return x == null ? $"Chưa có kết quả phân tích đã lưu cho event id='{id}' (có thể event này chưa được duyệt tới)." : EventAnalysisFormatter.ToText(x);
+    }
+
+    static string SearchEventAnalyses(ToolEnv env, JsonObject a)
+    {
+        var q = a.Str("query") ?? throw new ToolException("Thiếu query.");
+        var run = a.Str("run_id") ?? env.DefaultRunId();
+        var hits = Repo(env).Search(q, run, a.Str("node_key"), Math.Clamp(a.Int("limit", 10), 1, 30));
+        if (hits.Count == 0) return $"Không có kết quả phân tích từng dòng log nào khớp '{q}'.";
+        var sb = new StringBuilder();
+        foreach (var (x, score, snip) in hits)
+            sb.AppendLine($"- [event:{x.EventId}] #{x.Seq} {x.NodeKey}/{x.EventType} {x.Verdict} khớp={score}: …{snip}…");
+        sb.AppendLine("Dùng get_event_analysis để xem chi tiết.");
+        return sb.ToString();
+    }
+
+    static string GetRunContext(ToolEnv env, JsonObject a)
+        => EventAnalysisFormatter.ContextText(Repo(env).GetContext(RunOrDefault(env, a)));
 
     // ------------------------------------------------------------------ handlers
 
@@ -291,6 +388,50 @@ public static class LogTools
             if (!string.IsNullOrWhiteSpace(n.Criteria)) sb.AppendLine($"   Tiêu chí/ghi chú: {n.Criteria}");
         }
         return sb.ToString();
+    }
+
+    // ------------------------------------------------------------------ submit_event_analysis
+
+    /// <summary>Tool kết thúc cho lượt phân tích MỘT dòng log: kết luận + cập nhật ngữ cảnh cho lượt sau.</summary>
+    public static AgentTool BuildSubmitEventAnalysisTool()
+    {
+        var ids = AgentTool.Arr(AgentTool.Str("event id"), "Danh sách id của event làm bằng chứng");
+        var schema = AgentTool.Obj(new[] { "verdict", "summary", "digest", "run_state", "node_state" },
+            ("verdict", AgentTool.Str("Kết luận cho RIÊNG event này: pass | warning | fail | inconclusive", "pass", "warning", "fail", "inconclusive")),
+            ("summary", AgentTool.Str("1-3 câu: event này nói lên điều gì, đúng/sai so với đặc tả node, mô tả tổng thể và kết quả các bước trước.")),
+            ("checks", AgentTool.Arr(AgentTool.Obj(new[] { "name", "status", "detail", "evidence_ids" },
+                ("name", AgentTool.Str("Tên phép kiểm tra, vd: 'Input khớp output node trước'")),
+                ("status", AgentTool.Str("pass | fail | warn | unknown", "pass", "fail", "warn", "unknown")),
+                ("detail", AgentTool.Str("Kỳ vọng gì, thực tế thế nào")),
+                ("evidence_ids", ids)),
+                "Các phép kiểm tra đã thực hiện cho event này (bỏ trống nếu event chỉ mang tính thủ tục)")),
+            ("issues", AgentTool.Arr(AgentTool.Obj(new[] { "severity", "description", "evidence_ids" },
+                ("severity", AgentTool.Str("critical | major | minor | info", "critical", "major", "minor", "info")),
+                ("description", AgentTool.Str("Mô tả vấn đề")),
+                ("evidence_ids", ids)),
+                "Vấn đề MỚI phát hiện ở event này (để trống nếu không có)")),
+            ("evidence", AgentTool.Arr(AgentTool.Obj(new[] { "event_id", "quote" },
+                ("event_id", AgentTool.Str("id của event trong log (event hiện tại hoặc event trước đó)")),
+                ("quote", AgentTool.Str("Trích NGUYÊN VĂN ≤200 ký tự từ event_payload_json hoặc event_type của event đó")),
+                ("note", AgentTool.Str("Đoạn trích chứng minh điều gì"))),
+                "Bằng chứng: mọi evidence_ids ở trên phải có mặt ở đây")),
+            ("related_nodes", AgentTool.Arr(AgentTool.Obj(new[] { "node_key", "relation" },
+                ("node_key", AgentTool.Str("node_key của node liên quan")),
+                ("relation", AgentTool.Str("Quan hệ, vd: 'nhận output của', 'bàn giao cho', 'retry của', 'cùng mã đơn với'")),
+                ("note", AgentTool.Str("Ghi chú ngắn (tuỳ chọn)"))),
+                "Event này liên quan tới node nào khác (trước/sau/song song)? Để trống nếu chỉ liên quan node của chính nó")),
+            ("facts", AgentTool.Arr(AgentTool.Str("Một dữ kiện ≤200 ký tự"),
+                "Tối đa 5 dữ kiện quan trọng rút từ event cần mang theo cho các bước sau (mã đơn, tổng tiền, trạng thái, tham số...)")),
+            ("digest", AgentTool.Str("MỘT dòng ≤160 ký tự tóm tắt event; sẽ được đưa vào ngữ cảnh các lượt sau")),
+            ("run_state", AgentTool.Str("VIẾT LẠI toàn bộ tóm tắt tình trạng run đến hết event này (≤1200 ký tự): đã xảy ra gì, node nào xong/đang chạy, vấn đề đang mở, việc cần xác nhận về sau. Phải giữ lại mọi vấn đề đang mở từ ngữ cảnh cũ trừ khi đã được giải quyết.")),
+            ("node_state", AgentTool.Str("VIẾT LẠI trạng thái của node chứa event này đến hết event này (≤500 ký tự): node đã làm gì, input/output đã thấy, đúng/sai.")));
+        return new AgentTool
+        {
+            Name = SubmitEventAnalysis,
+            Description = "Nộp kết quả phân tích event hiện tại KÈM cập nhật ngữ cảnh cho lượt sau. Gọi đúng MỘT lần.",
+            Parameters = schema,
+            Handler = (a, ct) => Task.FromResult("ok")
+        };
     }
 
     // ------------------------------------------------------------------ submit_verdict

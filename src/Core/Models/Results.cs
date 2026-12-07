@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace WorkflowLogVerifier.Core.Models;
 
-public enum Verdict { Pass, Warning, Fail, Inconclusive, NoData }
+public enum Verdict { Pass, Warning, Fail, Inconclusive, NoData, Skipped }
 public enum CheckStatus { Pass, Fail, Warn, Unknown }
 public enum EvidenceStatus
 {
@@ -100,6 +100,12 @@ public sealed class ProjectData
     public string? CsvPath { get; set; }
     public string? SelectedRunId { get; set; }
     public WorkflowDefinition Workflow { get; set; } = new();
+    /// <summary>Các node người dùng BỎ CHỌN khi phân tích (mặc định rỗng = phân tích tất cả node). Log của các node này bị bỏ qua.</summary>
+    public List<string> ExcludedNodes { get; set; } = new();
     public List<NodeResult> Results { get; set; } = new();
+    /// <summary>Kết quả phân tích từng dòng log (duyệt theo thời gian).</summary>
+    public List<EventAnalysis> EventAnalyses { get; set; } = new();
+    /// <summary>Ngữ cảnh tích luỹ của từng run (để dừng/chạy tiếp và đưa vào lượt phân tích sau).</summary>
+    public List<RunContext> RunContexts { get; set; } = new();
     public List<ChatRecord> Chat { get; set; } = new();
 }

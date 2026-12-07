@@ -21,9 +21,15 @@ Thử nhanh bằng dữ liệu mẫu: `samples/sample_log.csv` (2 run: `run-001`
    (tự nhận dấu phân cách `,` `;` TAB, ô có xuống dòng/dấu nháy kép, `create_at` dạng ISO hoặc epoch). Chọn *Run đang xét* ở góc phải trên.
 2. **② Mô tả workflow** — mô tả tổng thể + danh sách node theo thứ tự chạy; mỗi node có `node_key` (trùng cột log), ý nghĩa, **input kỳ vọng**, **output kỳ vọng**, event_type kỳ vọng, tiêu chí đạt.
    Nút "Lấy node từ log CSV" tạo sẵn danh sách node_key theo thứ tự xuất hiện.
-3. **③ Phân tích** — "Phân tích tất cả node + tổng kết". Với mỗi node agent: lọc log theo `node_key` → sắp theo thời gian → đọc `event_payload_json` (có thể phân trang, tìm kiếm, đọc node trước để đối chiếu dữ liệu bàn giao) → nộp kết luận
-   (đạt / cảnh báo / lỗi / chưa kết luận) kèm các phép kiểm tra, vấn đề và **bằng chứng: id + node_key + event_type + trích dẫn nguyên văn**.
-   Cuối cùng có một bước tổng kết toàn workflow (kèm kiểm tra tất định: thiếu node, node lạ, sai thứ tự).
+3. **③ Phân tích** — **duyệt tuần tự từng dòng log theo thời gian** (mọi node xen kẽ đúng như lúc chạy), mỗi dòng một lượt LLM. Ở mỗi dòng, agent được cung cấp:
+   node của dòng đó + mô tả node (input/output/event_type kỳ vọng), mô tả tổng thể workflow, **kết quả các dòng trước** (tóm tắt run, trạng thái từng node, vấn đề đang mở, các event liền trước, các event trước của cùng node), và các **node liên quan**
+   (node liền trước/sau trong workflow hoặc do các bước trước nhận định). Kết quả của dòng (đạt / cảnh báo / lỗi / chưa kết luận, các phép kiểm tra, vấn đề, node liên quan, dữ kiện, **bằng chứng: id + trích dẫn nguyên văn** được đối chiếu với log)
+   và **ngữ cảnh tích luỹ** mới được lưu lại để đính vào lượt kế tiếp.
+   - **Chọn node để phân tích:** danh sách node bên trái có ô tick (mặc định chọn hết). Node bỏ tick → mọi dòng log của node đó bị **bỏ qua** (không tốn lượt LLM, không có kết quả; kết luận node = "Bỏ qua"); phạm vi được ghi vào system prompt, vào prompt từng dòng, vào bước tổng kết và vào ngữ cảnh để LLM (và agent chat) biết. Bỏ tick một node đã phân tích sẽ xoá kết quả cũ của node đó khi chạy lại.
+   - **Dừng / chạy tiếp:** tiến độ và ngữ cảnh lưu sau mỗi dòng; "▶ Phân tích / tiếp tục" chạy tiếp từ dòng chưa phân tích. "↻ Làm lại từ đầu" xoá và chạy lại. Một dòng LLM không nộp được kết quả → ghi "chưa kết luận" rồi đi tiếp (3 dòng liên tiếp lỗi thì dừng).
+   - Xong thì gộp kết quả theo node (không gọi LLM) và có một bước tổng kết toàn workflow (kèm kiểm tra tất định: thiếu node, node lạ, sai thứ tự — không tính node bỏ chọn). Nút "Tổng hợp lại node + tổng kết" làm lại bước này mà không duyệt lại log.
+   - Màn hình có 3 tab: *Từng dòng log* (timeline + phân tích chi tiết + payload tô màu), *Kết luận node / workflow*, *Ngữ cảnh tích luỹ*.
+   - Lưu ý chi phí: mỗi dòng log được chọn = ít nhất một lượt gọi LLM.
 4. **④ Chat** — hỏi đáp; agent tra cứu kết quả đã lưu trước, đọc lại log gốc khi cần, và phải trích dẫn `[event:<id>]` / `[result:<run>/<node>]`.
 5. **⑤ Cấu hình LLM** — URL Foundry, model, API key.
 

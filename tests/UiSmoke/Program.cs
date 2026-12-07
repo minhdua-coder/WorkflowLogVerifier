@@ -51,6 +51,39 @@ static class Program
          "issues":[],"evidence":[{"event_id":"23","quote":"\"sku\":\"SKU-A\",\"qty\":3,\"unit_price\":100","note":"item 1"},{"event_id":"22","quote":"\"quantity\":3"}]}
         """)!.AsObject(), logs, "run-002", "receive_order", "Nhận đơn hàng", 4, "gpt-demo"));
 
+        // phân tích từng dòng log: run-002 đã duyệt tới event 37, phần sau chưa phân tích (để thấy cả hai trạng thái)
+        var erepo = new EventAnalysisRepository(project.EventAnalyses, project.RunContexts);
+        var run2 = logs.GetRunEvents("run-002");
+        var idx37 = run2.ToList().FindIndex(e => e.Id == "37");
+        for (var i = 0; i <= idx37; i++)
+        {
+            var e = run2[i];
+            var bad = e.Id == "37";
+            var a = new EventAnalysis
+            {
+                RunId = "run-002", EventId = e.Id, Seq = i + 1, NodeKey = e.NodeKey, EventType = e.EventType, Time = e.CreatedAtRaw,
+                Verdict = bad ? Verdict.Fail : Verdict.Pass, Model = "gpt-demo", TotalTokens = 1800 + i * 30,
+                Summary = bad ? "total=300 nhưng subtotal 300 + tax 30 phải là 330: node tính thiếu thuế." : $"{e.EventType} của {e.NodeKey} hợp lệ so với đặc tả, nhất quán với các bước trước.",
+                Digest = bad ? "calculate_price: total=300 sai (phải 330), thiếu thuế 30" : $"{e.NodeKey}/{e.EventType} ổn",
+                Facts = { bad ? "subtotal=300, tax=30, total=300" : $"ghi nhận {e.EventType}" },
+                Checks = { new CheckItem { Name = bad ? "total = subtotal + tax" : "Đúng vai trò node", Status = bad ? CheckStatus.Fail : CheckStatus.Pass, Detail = bad ? "300 + 30 = 330 ≠ 300" : "khớp đặc tả", EvidenceIds = { e.Id } } }
+            };
+            if (bad)
+            {
+                a.Issues.Add(new IssueItem { Severity = "critical", Description = "total không cộng thuế → khách bị tính thiếu 30.", EvidenceIds = { e.Id } });
+                a.RelatedNodes.Add(new RelatedNodeRef { NodeKey = "validate_order", Relation = "nhận output của", Note = "tổng tiền phải khớp đơn đã xác thực" });
+                a.Evidence.Add(new EvidenceItem { EventId = e.Id, RunId = "run-002", NodeKey = e.NodeKey, EventType = e.EventType, Quote = "\"tax\":30,\"total\":300", Note = "output sai", Status = EvidenceStatus.Verified });
+                a.Evidence.Add(new EvidenceItem { EventId = "999999", RunId = "run-002", Quote = "không có", Status = EvidenceStatus.NotFound });
+            }
+            erepo.Upsert(a);
+        }
+        erepo.SetContext(new RunContext
+        {
+            RunId = "run-002", ProcessedCount = idx37 + 1, TotalEvents = run2.Count, LastEventId = "37",
+            RunState = "Đơn hàng đã nhận và xác thực, tồn kho đủ. calculate_price trả total=300 trong khi subtotal+tax=330 → lỗi nghiêm trọng đang mở.",
+            NodeStates = { ["receive_order"] = "đã chuẩn hoá 2 line → 2 item", ["validate_order"] = "đơn hợp lệ", ["check_inventory"] = "đủ hàng (sau 1 retry)", ["calculate_price"] = "total sai: 300 thay vì 330" }
+        });
+
         project.Chat.Add(new ChatRecord { Role = "user", Content = "Node nào có vấn đề?" });
         project.Chat.Add(new ChatRecord
         {
@@ -118,11 +151,45 @@ static class Program
                 Snap(win, Path.Combine(outDir, "2-workflow.png"));
 
                 vm.SelectedTabIndex = 2;
+                await Task.Delay(500);
+                // --- timeline từng dòng log ---
+                Console.WriteLine($"Timeline={vm.Timeline.Count} info='{vm.TimelineInfo}' scope='{vm.ScopeInfo}'");
+                if (vm.Timeline.Count != run2.Count) throw new Exception("Timeline phải có đủ event của run");
+                vm.SelectedTimelineRow = vm.Timeline.First(r => r.Id == "37");
+                await Task.Delay(500);
+                if (vm.CurrentAnalysis?.Verdict != Verdict.Fail) throw new Exception("Event 37 phải hiện kết quả fail");
+                Snap(win, Path.Combine(outDir, "3a-timeline.png"));
+                vm.SelectedTimelineRow = vm.Timeline.First(r => r.Seq == idx37 + 2);
                 await Task.Delay(300);
+                if (vm.CurrentAnalysis != null || !vm.TimelineNote.Contains("chưa được phân tích")) throw new Exception("Event chưa phân tích phải có ghi chú");
+
+                // --- chọn node: bỏ chọn validate_order ---
+                if (vm.Rows.Where(r => r.CanSelect).Any(r => !r.IsSelected)) throw new Exception("Mặc định phải chọn hết node");
+                vm.Rows.First(r => r.Key == "validate_order").IsSelected = false;
+                await Task.Delay(300);
+                var skippedRows = vm.Timeline.Count(r => r.IsExcluded);
+                Console.WriteLine($"Bỏ chọn validate_order → {skippedRows} event bị bỏ qua; scope='{vm.ScopeInfo}'");
+                if (skippedRows != run2.Count(e => e.NodeKey == "validate_order") || skippedRows == 0 || !vm.ScopeInfo.Contains("BỎ QUA")) throw new Exception("Bỏ chọn node không có hiệu lực");
+                vm.SelectedTimelineRow = vm.Timeline.First(r => r.IsExcluded);
+                await Task.Delay(300);
+                if (!vm.TimelineNote.Contains("BỎ CHỌN")) throw new Exception("Event của node bỏ chọn phải có ghi chú");
+                Snap(win, Path.Combine(outDir, "3b-scope.png"));
+                vm.SelectAllNodesCommand.Execute(null);
+                await Task.Delay(200);
+                if (vm.Timeline.Any(r => r.IsExcluded)) throw new Exception("Chọn tất cả phải bỏ trạng thái bỏ qua");
+
+                // --- kết luận node + ngữ cảnh ---
+                vm.AnalysisSubTab = 1;
                 vm.SelectedRow = vm.Rows.First(r => r.Key == "calculate_price");
                 await Task.Delay(400);
                 Console.WriteLine($"Rows={vm.Rows.Count} Current={vm.CurrentResult?.Verdict}");
                 Snap(win, Path.Combine(outDir, "3-analysis.png"));
+                vm.AnalysisSubTab = 2;
+                await Task.Delay(300);
+                Console.WriteLine("Context: " + vm.ContextText.Replace("\n", " | "));
+                if (!vm.ContextText.Contains("calculate_price")) throw new Exception("Ngữ cảnh tích luỹ phải hiện trạng thái node");
+                Snap(win, Path.Combine(outDir, "3c-context.png"));
+                vm.AnalysisSubTab = 0;
 
                 vm.SelectedTabIndex = 3;
                 await Task.Delay(500);

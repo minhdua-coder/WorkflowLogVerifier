@@ -38,6 +38,16 @@ public partial class MainWindow : Window
         if (EvidenceGrid.SelectedItem is EvidenceItem ev) _vm.OpenEvent(ev.EventId, ev.RunId);
     }
 
+    void EventEvidenceGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (EventEvidenceGrid.SelectedItem is EvidenceItem ev) _vm.OpenEvent(ev.EventId, ev.RunId);
+    }
+
+    void TimelineGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (TimelineGrid.SelectedItem is EventRowVm r) _vm.OpenEvent(r.Id, r.Event.WorkflowRunId);
+    }
+
     void TraceBox_TextChanged(object sender, TextChangedEventArgs e) => TraceBox.ScrollToEnd();
 
     void ChatInput_PreviewKeyDown(object sender, KeyEventArgs e)
